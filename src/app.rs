@@ -17,6 +17,7 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph},
     DefaultTerminal, Frame, Terminal,
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     color::{ColorTheme, GraphColorSet},
@@ -69,6 +70,8 @@ pub enum Ret {
 pub struct RefreshRequest {
     pub context: RefreshViewContext,
     pub ref_filter: RefFilterChange,
+    /// Checks in the refs list not applied yet, for the next app.
+    pub ref_checks: Option<FxHashSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +116,8 @@ pub struct App<'a> {
     app_status: AppStatus,
     ctx: Rc<AppContext>,
     ec: &'a EventController,
+    /// Checked refs (full names) kept while the refs list is closed. `None` follows the applied filter.
+    ref_checks: Option<FxHashSet<String>>,
 }
 
 impl<'a> App<'a> {
@@ -121,6 +126,7 @@ impl<'a> App<'a> {
         graph_image_manager: GraphImageManager<'a>,
         graph_color_set: &'a GraphColorSet,
         initial_selection: InitialSelection,
+        ref_checks: Option<FxHashSet<String>>,
         ctx: Rc<AppContext>,
         ec: &'a EventController,
     ) -> Self {
@@ -163,6 +169,7 @@ impl<'a> App<'a> {
             app_status: AppStatus::default(),
             ctx,
             ec,
+            ref_checks,
         };
 
         if let Some(warning) = &graph.warning {
@@ -193,180 +200,192 @@ impl App<'_> {
             // Keep image deletion, uploads, and text updates in the same frame.
             // Preparation and event handling stay outside the synchronized update.
             io::stdout().sync_update(|_| self.draw(terminal))??;
-            match self.ec.recv() {
-                AppEvent::Key(key) => {
-                    match self.app_status.status_line {
-                        StatusLine::None | StatusLine::Input { .. } => {
-                            // do nothing
-                        }
-                        StatusLine::Transient(_)
-                        | StatusLine::SearchResult { .. }
-                        | StatusLine::NotificationInfo(_)
-                        | StatusLine::NotificationSuccess(_)
-                        | StatusLine::NotificationWarn(_) => {
-                            // Clear message and pass key input as is
-                            self.clear_status_line();
-                        }
-                        StatusLine::NotificationError(_) => {
-                            // Clear message and cancel key input
-                            self.clear_status_line();
-                            continue;
-                        }
+            let event = self.ec.recv();
+            if let Some(ret) = self.handle_app_event(event)? {
+                return Ok(ret);
+            }
+        }
+    }
+
+    /// Handles one event. `Some` ends this app, to quit or to reload the repository.
+    fn handle_app_event(&mut self, event: AppEvent) -> Result<Option<Ret>, std::io::Error> {
+        match event {
+            AppEvent::Key(key) => {
+                match self.app_status.status_line {
+                    StatusLine::None | StatusLine::Input { .. } => {
+                        // do nothing
                     }
-
-                    let in_refs_list = matches!(self.view, View::Refs(_));
-                    let user_event = self.ctx.keybind.get(&key, in_refs_list);
-
-                    if let Some(UserEvent::Cancel) = user_event {
-                        if !self.app_status.numeric_prefix.is_empty() {
-                            // Clear numeric prefix and cancel the event
-                            self.app_status.numeric_prefix.clear();
-                            continue;
-                        }
+                    StatusLine::Transient(_)
+                    | StatusLine::SearchResult { .. }
+                    | StatusLine::NotificationInfo(_)
+                    | StatusLine::NotificationSuccess(_)
+                    | StatusLine::NotificationWarn(_) => {
+                        // Clear message and pass key input as is
+                        self.clear_status_line();
                     }
+                    StatusLine::NotificationError(_) => {
+                        // Clear message and cancel key input
+                        self.clear_status_line();
+                        return Ok(None);
+                    }
+                }
 
-                    match user_event {
-                        Some(UserEvent::ForceQuit) => {
-                            self.ec.send(AppEvent::Quit);
-                        }
-                        Some(ue) => {
-                            let event_with_count =
-                                process_numeric_prefix(&self.app_status.numeric_prefix, *ue, key);
-                            self.view.handle_event(event_with_count, key);
+                let in_refs_list = matches!(self.view, View::Refs(_));
+                let user_event = self.ctx.keybind.get(&key, in_refs_list);
+
+                if let Some(UserEvent::Cancel) = user_event {
+                    if !self.app_status.numeric_prefix.is_empty() {
+                        // Clear numeric prefix and cancel the event
+                        self.app_status.numeric_prefix.clear();
+                        return Ok(None);
+                    }
+                }
+
+                match user_event {
+                    Some(UserEvent::ForceQuit) => {
+                        self.ec.send(AppEvent::Quit);
+                    }
+                    Some(ue) => {
+                        let event_with_count =
+                            process_numeric_prefix(&self.app_status.numeric_prefix, *ue, key);
+                        self.view.handle_event(event_with_count, key);
+                        self.app_status.numeric_prefix.clear();
+                    }
+                    None => {
+                        if let StatusLine::Input { .. } = self.app_status.status_line {
+                            // In input mode, pass all key events to the view
+                            // fixme: currently, the only thing that processes key_event is searching the list,
+                            //        so this probably works, but it's not the right process...
                             self.app_status.numeric_prefix.clear();
-                        }
-                        None => {
-                            if let StatusLine::Input { .. } = self.app_status.status_line {
-                                // In input mode, pass all key events to the view
-                                // fixme: currently, the only thing that processes key_event is searching the list,
-                                //        so this probably works, but it's not the right process...
-                                self.app_status.numeric_prefix.clear();
-                                self.view.handle_event(
-                                    UserEventWithCount::from_event(UserEvent::Unknown),
-                                    key,
-                                );
-                            } else if let KeyCode::Char(c) = key.code {
-                                // Accumulate numeric prefix
-                                if c.is_ascii_digit()
-                                    && (c != '0' || !self.app_status.numeric_prefix.is_empty())
-                                {
-                                    self.app_status.numeric_prefix.push(c);
-                                }
+                            self.view.handle_event(
+                                UserEventWithCount::from_event(UserEvent::Unknown),
+                                key,
+                            );
+                        } else if let KeyCode::Char(c) = key.code {
+                            // Accumulate numeric prefix
+                            if c.is_ascii_digit()
+                                && (c != '0' || !self.app_status.numeric_prefix.is_empty())
+                            {
+                                self.app_status.numeric_prefix.push(c);
                             }
                         }
                     }
                 }
-                AppEvent::Resize(w, h) => {
-                    let _ = (w, h);
+            }
+            AppEvent::Resize(w, h) => {
+                let _ = (w, h);
+                self.update_tmux_pane_origin();
+            }
+            AppEvent::FocusGained => {
+                if self.ctx.image_protocol.redraw_on_focus_gained() {
                     self.update_tmux_pane_origin();
-                }
-                AppEvent::FocusGained => {
-                    if self.ctx.image_protocol.redraw_on_focus_gained() {
-                        self.update_tmux_pane_origin();
-                        self.app_status.pending_clear = PendingClear::Screen;
-                    }
-                }
-                AppEvent::Quit => {
-                    self.cleanup_graph_images()?;
-                    return Ok(Ret::Quit);
-                }
-                AppEvent::OpenDetail => {
-                    self.open_detail();
-                    self.app_status.pending_clear = PendingClear::ViewImages;
-                }
-                AppEvent::CloseDetail => {
-                    self.close_detail();
                     self.app_status.pending_clear = PendingClear::Screen;
-                }
-                AppEvent::OpenUserCommand(n) => {
-                    self.open_user_command(n);
-                }
-                AppEvent::CloseUserCommand => {
-                    self.close_user_command();
-                    self.app_status.pending_clear = PendingClear::Screen;
-                }
-                AppEvent::OpenRefs => {
-                    self.open_refs();
-                }
-                AppEvent::CloseRefs => {
-                    self.close_refs();
-                }
-                AppEvent::OpenHelp => {
-                    self.open_help();
-                    self.app_status.pending_clear = PendingClear::ViewImages;
-                }
-                AppEvent::CloseHelp => {
-                    self.close_help();
-                    self.app_status.pending_clear = PendingClear::Screen;
-                }
-                AppEvent::SelectOlderCommit => {
-                    self.select_older_commit();
-                }
-                AppEvent::SelectNewerCommit => {
-                    self.select_newer_commit();
-                }
-                AppEvent::SelectParentCommit => {
-                    self.select_parent_commit();
-                }
-                AppEvent::CopyToClipboard { name, value } => {
-                    self.copy_to_clipboard(name, value);
-                }
-                AppEvent::Refresh(context) => {
-                    self.cleanup_graph_images()?;
-                    let request = RefreshRequest {
-                        context,
-                        ref_filter: RefFilterChange::Keep,
-                    };
-                    return Ok(Ret::Refresh(request));
-                }
-                AppEvent::ChangeRefFilter { context, change } => {
-                    if change == RefFilterChange::Clear
-                        && self.repository.filtered_ref_names().is_none()
-                    {
-                        self.info_notification("No ref filter is applied".into());
-                        continue;
-                    }
-                    self.cleanup_graph_images()?;
-                    let request = RefreshRequest {
-                        context,
-                        ref_filter: change,
-                    };
-                    return Ok(Ret::Refresh(request));
-                }
-                AppEvent::ClearStatusLine => {
-                    self.clear_status_line();
-                }
-                AppEvent::UpdateStatusInput {
-                    message,
-                    cursor_byte_index,
-                    metadata,
-                } => {
-                    self.update_status_input(message, cursor_byte_index, metadata);
-                }
-                AppEvent::UpdateStatusTransient(msg) => {
-                    self.update_status_transient(msg);
-                }
-                AppEvent::UpdateSearchResult {
-                    message,
-                    options,
-                    matched,
-                } => {
-                    self.update_search_result(message, options, matched);
-                }
-                AppEvent::NotifyInfo(msg) => {
-                    self.info_notification(msg);
-                }
-                AppEvent::NotifySuccess(msg) => {
-                    self.success_notification(msg);
-                }
-                AppEvent::NotifyWarn(msg) => {
-                    self.warn_notification(msg);
-                }
-                AppEvent::NotifyError(msg) => {
-                    self.error_notification(msg);
                 }
             }
+            AppEvent::Quit => {
+                self.cleanup_graph_images()?;
+                return Ok(Some(Ret::Quit));
+            }
+            AppEvent::OpenDetail => {
+                self.open_detail();
+                self.app_status.pending_clear = PendingClear::ViewImages;
+            }
+            AppEvent::CloseDetail => {
+                self.close_detail();
+                self.app_status.pending_clear = PendingClear::Screen;
+            }
+            AppEvent::OpenUserCommand(n) => {
+                self.open_user_command(n);
+            }
+            AppEvent::CloseUserCommand => {
+                self.close_user_command();
+                self.app_status.pending_clear = PendingClear::Screen;
+            }
+            AppEvent::OpenRefs => {
+                self.open_refs();
+            }
+            AppEvent::CloseRefs => {
+                self.close_refs();
+            }
+            AppEvent::OpenHelp => {
+                self.open_help();
+                self.app_status.pending_clear = PendingClear::ViewImages;
+            }
+            AppEvent::CloseHelp => {
+                self.close_help();
+                self.app_status.pending_clear = PendingClear::Screen;
+            }
+            AppEvent::SelectOlderCommit => {
+                self.select_older_commit();
+            }
+            AppEvent::SelectNewerCommit => {
+                self.select_newer_commit();
+            }
+            AppEvent::SelectParentCommit => {
+                self.select_parent_commit();
+            }
+            AppEvent::CopyToClipboard { name, value } => {
+                self.copy_to_clipboard(name, value);
+            }
+            AppEvent::Refresh(context) => {
+                self.cleanup_graph_images()?;
+                let request = RefreshRequest {
+                    context,
+                    ref_filter: RefFilterChange::Keep,
+                    ref_checks: self.current_ref_checks(),
+                };
+                return Ok(Some(Ret::Refresh(request)));
+            }
+            AppEvent::ChangeRefFilter { context, change } => {
+                if change == RefFilterChange::Clear
+                    && self.repository.filtered_ref_names().is_none()
+                {
+                    self.info_notification("No ref filter is applied".into());
+                    return Ok(None);
+                }
+                self.cleanup_graph_images()?;
+                // The checks now are the applied filter, or none after clearing it.
+                let request = RefreshRequest {
+                    context,
+                    ref_filter: change,
+                    ref_checks: None,
+                };
+                return Ok(Some(Ret::Refresh(request)));
+            }
+            AppEvent::ClearStatusLine => {
+                self.clear_status_line();
+            }
+            AppEvent::UpdateStatusInput {
+                message,
+                cursor_byte_index,
+                metadata,
+            } => {
+                self.update_status_input(message, cursor_byte_index, metadata);
+            }
+            AppEvent::UpdateStatusTransient(msg) => {
+                self.update_status_transient(msg);
+            }
+            AppEvent::UpdateSearchResult {
+                message,
+                options,
+                matched,
+            } => {
+                self.update_search_result(message, options, matched);
+            }
+            AppEvent::NotifyInfo(msg) => {
+                self.info_notification(msg);
+            }
+            AppEvent::NotifySuccess(msg) => {
+                self.success_notification(msg);
+            }
+            AppEvent::NotifyWarn(msg) => {
+                self.warn_notification(msg);
+            }
+            AppEvent::NotifyError(msg) => {
+                self.error_notification(msg);
+            }
         }
+        Ok(None)
     }
 
     fn prepare_render(&mut self, terminal: &mut DefaultTerminal) -> Result<(), std::io::Error> {
@@ -764,7 +783,9 @@ impl App<'_> {
             self.view = View::of_refs(
                 commit_list_state,
                 &refs,
-                self.repository.filtered_ref_names(),
+                self.ref_checks
+                    .as_ref()
+                    .or(self.repository.filtered_ref_names()),
                 self.ctx.clone(),
                 self.ec.sender(),
             );
@@ -772,9 +793,17 @@ impl App<'_> {
     }
 
     fn close_refs(&mut self) {
+        self.ref_checks = self.current_ref_checks();
         if let View::Refs(ref mut view) = self.view {
             let commit_list_state = view.take_list_state();
             self.view = View::of_list(commit_list_state, self.ctx.clone(), self.ec.sender());
+        }
+    }
+
+    fn current_ref_checks(&self) -> Option<FxHashSet<String>> {
+        match &self.view {
+            View::Refs(view) => Some(view.checked_ref_names().into_iter().collect()),
+            _ => self.ref_checks.clone(),
         }
     }
 
@@ -1061,6 +1090,10 @@ fn build_external_command_parameters<'a>(
         area_height,
     })
 }
+
+#[cfg(test)]
+#[path = "tests/app_refs_list.rs"]
+mod refs_list_tests;
 
 #[cfg(test)]
 mod tests {

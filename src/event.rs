@@ -209,6 +209,23 @@ impl EventController {
     pub fn recv(&self) -> AppEvent {
         self.rx.recv()
     }
+
+    /// A controller without the terminal input thread; the test sends the events.
+    #[cfg(test)]
+    pub fn without_input() -> Self {
+        let (tx, rx) = mpsc::channel();
+        EventController {
+            tx: Sender { tx },
+            rx: Receiver { rx },
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn try_recv(&self) -> Option<AppEvent> {
+        self.rx.rx.try_recv().ok()
+    }
 }
 
 // The event triggered by user's key input
@@ -253,6 +270,8 @@ pub enum UserEvent {
     RefCheckToggle,
     RefFilterApply,
     RefFilterClear,
+    RefCheckAll,
+    RefUncheckAll,
     Unknown,
 }
 
@@ -321,6 +340,8 @@ impl<'de> Deserialize<'de> for UserEvent {
                         "ref_check_toggle" => Ok(UserEvent::RefCheckToggle),
                         "ref_filter_apply" => Ok(UserEvent::RefFilterApply),
                         "ref_filter_clear" => Ok(UserEvent::RefFilterClear),
+                        "ref_check_all" => Ok(UserEvent::RefCheckAll),
+                        "ref_uncheck_all" => Ok(UserEvent::RefUncheckAll),
                         _ => {
                             let msg = format!("Unknown user event: {value}");
                             Err(de::Error::custom(msg))
@@ -353,7 +374,11 @@ impl UserEvent {
     pub fn is_refs_list_only(&self) -> bool {
         matches!(
             self,
-            UserEvent::RefCheckToggle | UserEvent::RefFilterApply | UserEvent::RefFilterClear
+            UserEvent::RefCheckToggle
+                | UserEvent::RefFilterApply
+                | UserEvent::RefFilterClear
+                | UserEvent::RefCheckAll
+                | UserEvent::RefUncheckAll
         )
     }
 

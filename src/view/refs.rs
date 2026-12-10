@@ -47,16 +47,48 @@ impl<'a> RefsView<'a> {
         }
     }
 
-    pub fn handle_event(&mut self, event_with_count: UserEventWithCount, _: KeyEvent) {
+    pub fn handle_event(&mut self, event_with_count: UserEventWithCount, key: KeyEvent) {
         let event = event_with_count.event;
         let count = event_with_count.count;
+
+        if self.ref_list_state.is_search_editing() {
+            // Every key but Enter and Esc edits the query, including the refs list keys.
+            match event {
+                UserEvent::Confirm => {
+                    self.ref_list_state.apply_search();
+                    self.update_search_result();
+                }
+                UserEvent::Cancel => {
+                    self.cancel_search();
+                }
+                _ => {
+                    self.ref_list_state.handle_search_input(key);
+                    self.update_commit_list_selected();
+                    self.update_search_status();
+                }
+            }
+            return;
+        }
 
         match event {
             UserEvent::Quit => {
                 self.tx.send(AppEvent::Quit);
             }
+            UserEvent::Cancel if self.ref_list_state.is_search_active() => {
+                self.cancel_search();
+            }
             UserEvent::Cancel | UserEvent::Close | UserEvent::RefList => {
                 self.tx.send(AppEvent::CloseRefs);
+            }
+            UserEvent::Search => {
+                self.ref_list_state.start_search();
+                self.update_search_status();
+            }
+            UserEvent::RefCheckAll => {
+                self.ref_list_state.check_visible();
+            }
+            UserEvent::RefUncheckAll => {
+                self.ref_list_state.uncheck_all();
             }
             UserEvent::NavigateDown | UserEvent::SelectDown => {
                 for _ in 0..count {
@@ -186,6 +218,48 @@ impl<'a> RefsView<'a> {
         self.tx.send(AppEvent::CopyToClipboard { name, value });
     }
 
+    fn cancel_search(&mut self) {
+        self.ref_list_state.cancel_search();
+        self.update_commit_list_selected();
+        self.tx.send(AppEvent::ClearStatusLine);
+    }
+
+    fn update_search_status(&self) {
+        let state = &self.ref_list_state;
+        self.tx.send(AppEvent::UpdateStatusInput {
+            message: state.search_query_string(),
+            cursor_byte_index: state.search_query_cursor_byte_index(),
+            metadata: if state.search_query().is_empty() {
+                String::new()
+            } else {
+                match_count_text(state.search_match_count())
+            },
+        });
+    }
+
+    fn update_search_result(&self) {
+        let state = &self.ref_list_state;
+        if !state.is_search_active() {
+            self.tx.send(AppEvent::ClearStatusLine);
+            return;
+        }
+        let count = state.search_match_count();
+        self.tx.send(AppEvent::UpdateSearchResult {
+            message: format!(
+                "{} (query: \"{}\")",
+                match_count_text(count),
+                state.search_query()
+            ),
+            options: String::new(),
+            matched: count > 0,
+        });
+    }
+
+    /// Full names of the checked refs, including checks not applied yet.
+    pub fn checked_ref_names(&self) -> Vec<String> {
+        self.ref_list_state.checked_ref_names()
+    }
+
     fn apply_ref_filter(&self) {
         let names = self.ref_list_state.checked_ref_names();
         if names.is_empty() {
@@ -228,4 +302,9 @@ impl<'a> RefsView<'a> {
         self.update_commit_list_selected();
         self.as_mut_list_state().restore_selected_row(selected_row);
     }
+}
+
+fn match_count_text(count: usize) -> String {
+    let unit = if count == 1 { "ref" } else { "refs" };
+    format!("{count} matching {unit}")
 }

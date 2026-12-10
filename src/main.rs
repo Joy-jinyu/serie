@@ -250,6 +250,7 @@ fn main() -> Result<()> {
 
     let ec = event::EventController::init();
     let mut refresh_view_context = None;
+    let mut ref_checks = None;
     let mut terminal = None;
 
     let ret: Result<()> = (|| loop {
@@ -299,6 +300,7 @@ fn main() -> Result<()> {
             graph_image_manager,
             &graph_color_set,
             initial_selection,
+            ref_checks.take(),
             ctx.clone(),
             &ec,
         );
@@ -309,6 +311,7 @@ fn main() -> Result<()> {
             }
             Ret::Refresh(request) => {
                 refresh_view_context = Some(request.context);
+                ref_checks = request.ref_checks;
                 match request.ref_filter {
                     app::RefFilterChange::Keep => {}
                     app::RefFilterChange::Apply(names) => {

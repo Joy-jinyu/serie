@@ -39,6 +39,8 @@ refresh = ["shift-r"]
 ref_check_toggle = ["space"]
 ref_filter_apply = ["f"]
 ref_filter_clear = ["shift-f"]
+ref_check_all = ["a"]
+ref_uncheck_all = ["shift-a"]
 
 user_command_1 = ["d"]
 

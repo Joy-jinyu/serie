@@ -68,8 +68,15 @@ The default key bindings can be overridden.
 | <kbd>Space</kbd>                                   | Check/uncheck ref for filter | `ref_check_toggle`               |
 | <kbd>f</kbd>                                       | Show only checked refs       | `ref_filter_apply`               |
 | <kbd>F</kbd>                                       | Clear ref filter             | `ref_filter_clear`               |
+| <kbd>a</kbd>                                       | Check all listed refs        | `ref_check_all`                  |
+| <kbd>A</kbd>                                       | Uncheck all refs             | `ref_uncheck_all`                |
+| <kbd>/</kbd>                                       | Start search                 | `search`                         |
+| <kbd>Enter</kbd>                                   | Apply search                 | `confirm`                        |
+| <kbd>Esc</kbd>                                     | Cancel search                | `cancel`                         |
 
-The keys of `ref_check_toggle`, `ref_filter_apply` and `ref_filter_clear` only work in the refs list, where their default keys take precedence over the default bindings of the same keys (<kbd>Space</kbd> still pages down in the commit list). A key you bind in the config file replaces these defaults everywhere. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how the filter works.
+Searching lists only the refs whose names contain the query, ignoring case, under the categories that have a match. While typing, every key but <kbd>Enter</kbd> and <kbd>Esc</kbd> edits the query. <kbd>Enter</kbd> keeps the list filtered, and <kbd>Esc</kbd> shows the whole list again; when no search is active, <kbd>Esc</kbd> closes the refs list. <kbd>a</kbd> checks the refs currently listed: the opened part of the tree, or every match while searching. <kbd>A</kbd> unchecks all refs, listed or not. Checks that are not applied yet are kept when the refs list is closed and reopened, and when refreshing; checks of deleted refs are dropped.
+
+The keys of `ref_check_toggle`, `ref_filter_apply`, `ref_filter_clear`, `ref_check_all` and `ref_uncheck_all` only work in the refs list, where their default keys take precedence over the default bindings of the same keys (<kbd>Space</kbd> still pages down in the commit list). A key you bind in the config file replaces these defaults everywhere. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how the filter works.
 
 #### User Command
 

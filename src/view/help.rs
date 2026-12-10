@@ -296,6 +296,11 @@ fn build_lines(
         (vec![UserEvent::RefCheckToggle], "Check/uncheck ref for filter".into()),
         (vec![UserEvent::RefFilterApply], "Show only checked refs".into()),
         (vec![UserEvent::RefFilterClear], "Clear ref filter".into()),
+        (vec![UserEvent::RefCheckAll], "Check all listed refs".into()),
+        (vec![UserEvent::RefUncheckAll], "Uncheck all refs".into()),
+        (vec![UserEvent::Search], "Start search".into()),
+        (vec![UserEvent::Confirm], "Apply search".into()),
+        (vec![UserEvent::Cancel], "Cancel search".into()),
     ];
     let (refs_key_lines, refs_value_lines) = build_block_lines("Refs List:", refs_helps, color_theme, keybind);
     

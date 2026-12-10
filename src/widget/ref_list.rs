@@ -2,12 +2,14 @@ use std::{collections::HashSet, rc::Rc};
 
 use ratatui::{
     buffer::Buffer,
+    crossterm::event::{Event, KeyEvent},
     layout::Rect,
     style::Style,
     widgets::{Block, Borders, Padding, StatefulWidget},
 };
 use rustc_hash::FxHashSet;
 use semver::Version;
+use tui_input::{backend::crossterm::EventHandler, Input};
 
 use crate::{
     app::AppContext,
@@ -37,6 +39,9 @@ pub struct RefListState {
     opened: HashSet<Vec<String>>,
     offset: usize,
     scroll_to_selection: bool,
+    /// A non-empty query turns the tree into a flat list of the matching refs.
+    search_input: Input,
+    search_editing: bool,
 }
 
 impl RefListState {
@@ -57,6 +62,8 @@ impl RefListState {
             opened,
             offset: 0,
             scroll_to_selection: true,
+            search_input: Input::default(),
+            search_editing: false,
         };
         state.rebuild_visible_rows();
         state
@@ -88,6 +95,10 @@ impl RefListState {
     }
 
     pub fn open_node(&mut self) {
+        // Search rows are always shown open; the tree keeps its state until the search ends.
+        if self.is_search_active() {
+            return;
+        }
         if self
             .visible_rows
             .iter()
@@ -100,6 +111,13 @@ impl RefListState {
     }
 
     pub fn close_node(&mut self) {
+        if self.is_search_active() {
+            if self.selected.len() > 1 {
+                self.selected.truncate(1);
+                self.scroll_to_selection = true;
+            }
+            return;
+        }
         if self.opened.remove(&self.selected) {
             self.rebuild_visible_rows();
         } else if self.selected.len() > 1 {
@@ -139,6 +157,118 @@ impl RefListState {
         }
     }
 
+    /// Checks every checkable ref in the visible rows: the opened part of the tree, or all search matches.
+    pub fn check_visible(&mut self) {
+        let keys: Vec<(RefKind, String)> = self
+            .visible_rows
+            .iter()
+            .filter_map(|row| ref_key_of(&row.identifier))
+            .map(|(kind, name)| (kind, name.to_string()))
+            .filter(|key| self.checkable.contains(key))
+            .collect();
+        self.checked.extend(keys);
+    }
+
+    /// Unchecks every ref, visible or not.
+    pub fn uncheck_all(&mut self) {
+        self.checked.clear();
+    }
+
+    pub fn is_search_editing(&self) -> bool {
+        self.search_editing
+    }
+
+    /// Whether a query filters the list, while it is edited or after it is confirmed.
+    pub fn is_search_active(&self) -> bool {
+        self.search_editing || !self.search_input.value().is_empty()
+    }
+
+    pub fn start_search(&mut self) {
+        self.search_editing = true;
+    }
+
+    pub fn handle_search_input(&mut self, key: KeyEvent) {
+        let selected = tree_path(&self.selected);
+        self.search_input.handle_event(&Event::Key(key));
+        if self.search_input.value().is_empty() {
+            self.show_tree_selecting(selected);
+            return;
+        }
+        self.rebuild_visible_rows();
+        // A search row is `[root, short name]`.
+        self.selected = match selected.as_slice() {
+            [root, .., name] => vec![root.clone(), name.clone()],
+            _ => selected,
+        };
+        if self.selected_index().is_none() {
+            // Move to the first match. With no match nothing is selected, so no key acts on a hidden ref.
+            self.selected = self
+                .visible_rows
+                .iter()
+                .find(|row| row.depth > 0)
+                .map(|row| row.identifier.clone())
+                .unwrap_or_default();
+        }
+        self.offset = 0;
+        self.scroll_to_selection = true;
+    }
+
+    /// Keeps the list filtered and goes back to moving in it. An empty query ends the search.
+    pub fn apply_search(&mut self) {
+        self.search_editing = false;
+        if self.search_input.value().is_empty() {
+            self.cancel_search();
+        }
+    }
+
+    /// Shows the whole tree again, keeping the selected ref selected.
+    pub fn cancel_search(&mut self) {
+        let selected = tree_path(&self.selected);
+        self.search_editing = false;
+        self.search_input.reset();
+        self.show_tree_selecting(selected);
+    }
+
+    /// Rebuilds the tree rows with `selected` (a tree path) opened up to and selected.
+    fn show_tree_selecting(&mut self, selected: Vec<String>) {
+        for depth in 1..selected.len() {
+            self.opened.insert(selected[..depth].to_vec());
+        }
+        self.rebuild_visible_rows();
+        self.selected = selected;
+        if self.selected_index().is_none() {
+            self.selected = vec![TREE_BRANCH_ROOT_IDENT.into()];
+        }
+        self.offset = 0;
+        self.scroll_to_selection = true;
+    }
+
+    /// The query shown in the status line, with the `/` prompt.
+    pub fn search_query_string(&self) -> String {
+        format!("/{}", self.search_input.value())
+    }
+
+    pub fn search_query_cursor_byte_index(&self) -> usize {
+        let query = self.search_input.value();
+        query
+            .char_indices()
+            .nth(self.search_input.cursor())
+            .map_or(query.len(), |(index, _)| index)
+            + 1 // add 1 for "/"
+    }
+
+    pub fn search_query(&self) -> &str {
+        self.search_input.value()
+    }
+
+    /// Number of refs listed while searching.
+    pub fn search_match_count(&self) -> usize {
+        if self.search_input.value().is_empty() {
+            return 0;
+        }
+        self.visible_rows.iter().filter(|row| row.depth > 0).count()
+    }
+
     /// Full names of the checked refs, sorted.
     pub fn checked_ref_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -174,8 +304,12 @@ impl RefListState {
         }
     }
 
+    /// Selection and opened nodes of the tree, with a search match translated to its place in the tree.
     pub fn current_tree_status(&self) -> (Vec<String>, Vec<Vec<String>>) {
-        (self.selected.clone(), self.opened.iter().cloned().collect())
+        let selected = tree_path(&self.selected);
+        let mut opened: Vec<Vec<String>> = self.opened.iter().cloned().collect();
+        opened.extend((1..selected.len()).map(|depth| selected[..depth].to_vec()));
+        (selected, opened)
     }
 
     pub fn reset_tree_status(&mut self, selected: Vec<String>, opened: Vec<Vec<String>>) {
@@ -206,7 +340,12 @@ impl RefListState {
 
     fn rebuild_visible_rows(&mut self) {
         self.visible_rows.clear();
-        collect_visible_rows(&self.roots, &self.opened, &[], &mut self.visible_rows);
+        let query = self.search_input.value().to_lowercase();
+        if query.is_empty() {
+            collect_visible_rows(&self.roots, &self.opened, &[], &mut self.visible_rows);
+        } else {
+            collect_search_rows(&self.roots, &query, &mut self.visible_rows);
+        }
     }
 }
 
@@ -224,12 +363,30 @@ fn ref_key_of(identifier: &[String]) -> Option<RefKey<'_>> {
     Some((kind, name))
 }
 
+/// Tree path of a row: `[root, "origin", "origin/master"]` for `[root, "origin/master"]`.
+fn tree_path(identifier: &[String]) -> Vec<String> {
+    let [root, .., name] = identifier else {
+        return identifier.to_vec();
+    };
+    let mut path = vec![root.clone()];
+    let mut prefix = String::new();
+    for part in name.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        path.push(prefix.clone());
+    }
+    path
+}
+
 #[derive(Debug)]
 struct VisibleRefRow {
     identifier: Vec<String>,
     name: String,
     depth: usize,
     has_children: bool,
+    expanded: bool,
 }
 
 fn collect_visible_rows(
@@ -241,14 +398,65 @@ fn collect_visible_rows(
     for node in nodes {
         let mut identifier = parent.to_vec();
         identifier.push(node.identifier.clone());
+        let expanded = opened.contains(&identifier);
         rows.push(VisibleRefRow {
             identifier: identifier.clone(),
             name: node.name.clone(),
             depth: parent.len(),
             has_children: !node.children.is_empty(),
+            expanded,
         });
-        if opened.contains(&identifier) {
+        if expanded {
             collect_visible_rows(&node.children, opened, &identifier, rows);
+        }
+    }
+}
+
+/// Category roots that have matches, each followed by its matching refs by short name.
+/// `query` is lowercase; a ref matches when its name (or a stash message) contains it.
+fn collect_search_rows(roots: &[RefTreeNode], query: &str, rows: &mut Vec<VisibleRefRow>) {
+    for root in roots {
+        let mut leaves = Vec::new();
+        collect_leaves(&root.children, &mut leaves);
+        let is_stash = root.identifier == TREE_STASH_ROOT_IDENT;
+        let matches: Vec<&RefTreeNode> = leaves
+            .into_iter()
+            .filter(|leaf| {
+                leaf.identifier.to_lowercase().contains(query)
+                    || (is_stash && leaf.name.to_lowercase().contains(query))
+            })
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        rows.push(VisibleRefRow {
+            identifier: vec![root.identifier.clone()],
+            name: root.name.clone(),
+            depth: 0,
+            has_children: true,
+            expanded: true,
+        });
+        rows.extend(matches.into_iter().map(|leaf| VisibleRefRow {
+            identifier: vec![root.identifier.clone(), leaf.identifier.clone()],
+            // A stash row shows its message, a ref row its whole short name.
+            name: if is_stash {
+                leaf.name.clone()
+            } else {
+                leaf.identifier.clone()
+            },
+            depth: 1,
+            has_children: false,
+            expanded: false,
+        }));
+    }
+}
+
+fn collect_leaves<'a>(nodes: &'a [RefTreeNode], leaves: &mut Vec<&'a RefTreeNode>) {
+    for node in nodes {
+        if node.children.is_empty() {
+            leaves.push(node);
+        } else {
+            collect_leaves(&node.children, leaves);
         }
     }
 }
@@ -309,7 +517,7 @@ impl StatefulWidget for RefList {
                 } else {
                     "  "
                 }
-            } else if state.opened.contains(&row.identifier) {
+            } else if row.expanded {
                 "▾ "
             } else {
                 "▸ "

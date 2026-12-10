@@ -28,14 +28,15 @@ use crate::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// master: c1 - c2 (v1.0, origin/master)
-/// feature: c1 - f1 (v2.0), tag `feature` on c1
+/// feature: c1 - f1 (v2.0), tags `feature` and `rc-release` on c1
 /// release-1: c2 - r1, release-2: c1 - r2
 /// wip (HEAD): c2 - w1, with a stash on top
-fn build_fixture(path: &Path) {
+pub(crate) fn build_fixture(path: &Path) {
     let git = GitRepository::new(path);
     git.init();
     git.commit("c1", "2024-01-01");
     git.tag("feature");
+    git.tag("rc-release");
     git.checkout_b("feature");
     git.commit("f1", "2024-01-02");
     git.tag("v2.0");
@@ -56,7 +57,7 @@ fn build_fixture(path: &Path) {
     git.stash("2024-01-07");
 }
 
-fn load(path: &Path, filter: Option<RefFilter>) -> crate::Result<Repository> {
+pub(crate) fn load(path: &Path, filter: Option<RefFilter>) -> crate::Result<Repository> {
     Repository::load(
         path,
         git::SortCommit::Chronological,
@@ -270,6 +271,7 @@ fn filtered_repository_still_lists_every_ref() -> TestResult {
             "feature",
             "master",
             "origin/master",
+            "rc-release",
             "release-1",
             "release-2",
             "stash@{0}",
@@ -304,7 +306,7 @@ fn command_line_refs_win_over_config_and_empty_means_no_filter() {
     assert_eq!(initial_ref_selection(None, None), None);
 }
 
-fn buffer_lines(buffer: &Buffer) -> Vec<String> {
+pub(crate) fn buffer_lines(buffer: &Buffer) -> Vec<String> {
     let area = buffer.area;
     (area.top()..area.bottom())
         .map(|y| {
