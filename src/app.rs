@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io::{self, Write},
     path::PathBuf,
     rc::Rc,
@@ -7,8 +8,8 @@ use std::{
 use ratatui::{
     backend::Backend,
     crossterm::{
-        event::{KeyCode, KeyEvent},
-        SynchronizedUpdate,
+        event::{DisableFocusChange, EnableFocusChange, KeyCode, KeyEvent},
+        execute, SynchronizedUpdate,
     },
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style, Stylize},
@@ -77,6 +78,7 @@ pub struct AppContext {
     pub ui_config: UiConfig,
     pub color_theme: ColorTheme,
     pub image_protocol: ImageProtocol,
+    pub tmux_pane_origin: Cell<Option<(u16, u16)>>,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +177,7 @@ impl App<'_> {
             self.init_with_context(context);
         }
 
+        self.update_tmux_pane_origin();
         self.app_status.pending_clear = PendingClear::Screen;
 
         loop {
@@ -246,6 +249,13 @@ impl App<'_> {
                 }
                 AppEvent::Resize(w, h) => {
                     let _ = (w, h);
+                    self.update_tmux_pane_origin();
+                }
+                AppEvent::FocusGained => {
+                    if self.ctx.image_protocol.redraw_on_focus_gained() {
+                        self.update_tmux_pane_origin();
+                        self.app_status.pending_clear = PendingClear::Screen;
+                    }
                 }
                 AppEvent::Quit => {
                     self.cleanup_graph_images()?;
@@ -488,6 +498,32 @@ fn split_app_areas(area: Rect) -> [Rect; 2] {
     Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area)
 }
 
+/// Enables focus reporting when the image protocol needs it, and disables it again on panic.
+pub fn init_focus_reporting(image_protocol: ImageProtocol) {
+    if !image_protocol.redraw_on_focus_gained() {
+        return;
+    }
+    set_focus_reporting(&image_protocol, true);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        set_focus_reporting(&image_protocol, false);
+        hook(info);
+    }));
+}
+
+/// Focus reporting is only enabled when the image protocol needs a redraw on focus gained.
+pub fn set_focus_reporting(image_protocol: &ImageProtocol, enabled: bool) {
+    if !image_protocol.redraw_on_focus_gained() {
+        return;
+    }
+    let mut stdout = io::stdout();
+    let _ = if enabled {
+        execute!(stdout, EnableFocusChange)
+    } else {
+        execute!(stdout, DisableFocusChange)
+    };
+}
+
 fn clear_fullscreen<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
     // Terminal::clear queries the cursor position, competing with our input thread.
     // A fullscreen redraw positions the cursor itself, so only clear the screen and
@@ -501,6 +537,11 @@ fn clear_fullscreen<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Err
 impl App<'_> {
     fn update_state(&mut self, view_area: Rect) {
         self.app_status.view_area = view_area;
+    }
+
+    fn update_tmux_pane_origin(&self) {
+        let origin = self.ctx.image_protocol.tmux_pane_origin();
+        self.ctx.tmux_pane_origin.set(origin);
     }
 
     fn clear_view_image_area(&self, terminal: &mut DefaultTerminal) -> Result<(), std::io::Error> {
@@ -641,9 +682,11 @@ impl App<'_> {
             &self.ctx,
         ) {
             Ok(params) => {
+                set_focus_reporting(&self.ctx.image_protocol, false);
                 self.ec.suspend();
                 let exec_result = exec_user_command_suspend(params);
                 self.ec.resume();
+                set_focus_reporting(&self.ctx.image_protocol, true);
 
                 if extract_user_command_refresh_by_number(user_command_number, &self.ctx) {
                     self.view.refresh();

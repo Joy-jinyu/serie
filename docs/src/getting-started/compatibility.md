@@ -32,8 +32,11 @@ Rendering using Unicode Placeholder is available by explicitly specifying `kitty
 
 ### Partially supported environments
 
-- tmux is supported only when using the kitty Unicode placeholder protocol.
+- tmux is supported only when using the kitty Unicode placeholder protocol, or the Inline Images Protocol on iTerm2.
   - Requires `set -g allow-passthrough on` in tmux.conf (version 3.2+).
+  - With the Inline Images Protocol, tmux erases the graph images whenever it redraws the pane, so Serie redraws the screen when its pane gains focus. tmux reports focus changes on window and pane switches only with `set -g focus-events on` in tmux.conf (off by default); without it, the graph stays blank after switching back until the pane is resized.
+  - With the Inline Images Protocol, the graph may be misplaced on a client that is smaller than the tmux window (multiple clients of different sizes).
+  - Tested with iTerm2 and tmux 3.6.
 
 ### Unsupported environments
 

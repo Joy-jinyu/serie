@@ -1,7 +1,9 @@
 use std::{
+    borrow::Cow,
     env,
     io::{self, Write},
     num::NonZeroU16,
+    process::{Command, Stdio},
 };
 
 use base64::Engine;
@@ -20,7 +22,9 @@ pub fn auto_detect() -> ImageProtocol {
             ImageProtocol::Kitty
         }
     } else {
-        ImageProtocol::Iterm2
+        ImageProtocol::Iterm2 {
+            tmux: detect_tmux(),
+        }
     }
 }
 
@@ -42,7 +46,7 @@ pub fn detect_tmux() -> bool {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ImageProtocol {
-    Iterm2,
+    Iterm2 { tmux: bool },
     Kitty,
     KittyUnicode { tmux: bool },
 }
@@ -52,11 +56,23 @@ pub struct PreparedImageCell {
     symbol: String,
     style: Style,
     diff_option: CellDiffOption,
+    tmux_passthrough: bool,
 }
 
 impl PreparedImageCell {
-    pub fn symbol(&self) -> &str {
-        &self.symbol
+    /// `x` and `y` are the 0-based cell position in the terminal (the tmux pane).
+    /// `tmux_pane_origin` comes from `ImageProtocol::tmux_pane_origin`.
+    pub fn symbol_at(&self, x: u16, y: u16, tmux_pane_origin: Option<(u16, u16)>) -> Cow<'_, str> {
+        if self.tmux_passthrough {
+            Cow::Owned(iterm2_tmux_passthrough(
+                &self.symbol,
+                x,
+                y,
+                tmux_pane_origin,
+            ))
+        } else {
+            Cow::Borrowed(&self.symbol)
+        }
     }
 
     pub fn style(&self) -> Style {
@@ -86,8 +102,13 @@ impl PreparedImage {
 
 impl ImageProtocol {
     pub fn prepare_image(&self, bytes: &[u8], cell_width: usize, image_id: u32) -> PreparedImage {
+        let tmux_passthrough = matches!(self, ImageProtocol::Iterm2 { tmux: true });
         let symbol = match self {
-            ImageProtocol::Iterm2 => iterm2_encode(bytes, cell_width, 1),
+            ImageProtocol::Iterm2 { tmux: false } => iterm2_encode(bytes, cell_width, 1),
+            // The passthrough wrapper is added at render time, when the cell position is known.
+            ImageProtocol::Iterm2 { tmux: true } => {
+                iterm2_encode(bytes, cell_width, 1).replace('\x1b', "\x1b\x1b")
+            }
             ImageProtocol::Kitty => kitty_encode(bytes, cell_width, 1),
             ImageProtocol::KittyUnicode { tmux } => {
                 return kitty_unicode_prepare(bytes, cell_width, image_id, *tmux);
@@ -100,12 +121,14 @@ impl ImageProtocol {
             // The escape sequence occupies one buffer cell. Covered cells are skipped below,
             // so its string width must not make diffing jump past the image or into another row.
             diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
+            tmux_passthrough,
         });
         for _ in 1..cell_width {
             cells.push(PreparedImageCell {
                 symbol: String::new(),
                 style: Style::default(),
                 diff_option: CellDiffOption::Skip,
+                tmux_passthrough: false,
             });
         }
         PreparedImage {
@@ -116,7 +139,7 @@ impl ImageProtocol {
 
     pub fn clear_line(&self, y: u16) {
         match self {
-            ImageProtocol::Iterm2 => {}
+            ImageProtocol::Iterm2 { .. } => {}
             ImageProtocol::Kitty => kitty_clear_line(y),
             ImageProtocol::KittyUnicode { .. } => {}
         }
@@ -124,7 +147,7 @@ impl ImageProtocol {
 
     pub fn clear(&self) {
         match self {
-            ImageProtocol::Iterm2 => {}
+            ImageProtocol::Iterm2 { .. } => {}
             ImageProtocol::Kitty => kitty_clear(),
             ImageProtocol::KittyUnicode { .. } => {}
         }
@@ -132,10 +155,93 @@ impl ImageProtocol {
 
     pub fn delete_images(&self, image_ids: &[u32]) -> Result<(), std::io::Error> {
         match self {
-            ImageProtocol::Iterm2 | ImageProtocol::Kitty => Ok(()),
+            ImageProtocol::Iterm2 { .. } | ImageProtocol::Kitty => Ok(()),
             ImageProtocol::KittyUnicode { tmux } => kitty_unicode_delete_images(image_ids, *tmux),
         }
     }
+
+    /// tmux redraws a pane from its own text grid, which erases iTerm2 images passed through to
+    /// the outer terminal. Focus-in is reported when the pane is shown again, so the app can redraw.
+    pub fn redraw_on_focus_gained(&self) -> bool {
+        matches!(self, ImageProtocol::Iterm2 { tmux: true })
+    }
+
+    /// The top-left cell of the tmux pane in the outer terminal, 0-based.
+    /// Query again whenever the pane may have moved (start, resize, focus gained).
+    pub fn tmux_pane_origin(&self) -> Option<(u16, u16)> {
+        match self {
+            ImageProtocol::Iterm2 { tmux: true } => query_tmux_pane_origin(),
+            _ => None,
+        }
+    }
+}
+
+// tmux writes passthrough data to the outer terminal immediately, wherever its cursor happens
+// to be, and before any pending text of the same output. So each image moves the outer cursor
+// to its own cell first.
+fn iterm2_tmux_passthrough(
+    escaped_seq: &str,
+    x: u16,
+    y: u16,
+    tmux_pane_origin: Option<(u16, u16)>,
+) -> String {
+    match tmux_pane_origin {
+        Some((left, top)) => format!(
+            "\x1bPtmux;\x1b\x1b[{};{}H{escaped_seq}\x1b\\",
+            top + y + 1,
+            left + x + 1
+        ),
+        None => format!("\x1bPtmux;{escaped_seq}\x1b\\"),
+    }
+}
+
+fn query_tmux_pane_origin() -> Option<(u16, u16)> {
+    let pane = env::var("TMUX_PANE").ok()?;
+    let output = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &pane,
+            "#{pane_left},#{pane_top},#{window_offset_x},#{window_offset_y},#{status},#{status-position}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_tmux_pane_origin(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+// Same offsets as tmux uses for its own output: pane position, minus the window offset when the
+// window is larger than the client, plus the status lines when the status bar is at the top.
+fn parse_tmux_pane_origin(s: &str) -> Option<(u16, u16)> {
+    let fields: Vec<&str> = s.trim_end().split(',').collect();
+    let [left, top, offset_x, offset_y, status, status_position] = fields[..] else {
+        return None;
+    };
+    let number = |v: &str| -> Option<u16> {
+        if v.is_empty() {
+            Some(0)
+        } else {
+            v.parse().ok()
+        }
+    };
+    let status_lines = match status {
+        "off" => 0,
+        "on" => 1,
+        n => n.parse().ok()?,
+    };
+    let status_top = if status_position == "top" {
+        status_lines
+    } else {
+        0
+    };
+    let left = number(left)?.saturating_sub(number(offset_x)?);
+    let top = (number(top)? + status_top).saturating_sub(number(offset_y)?);
+    Some((left, top))
 }
 
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
@@ -511,6 +617,7 @@ fn kitty_unicode_prepare(
             symbol,
             style: Style::default().fg(foreground),
             diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
+            tmux_passthrough: false,
         });
     }
 
@@ -599,5 +706,44 @@ fn passthrough_escapes(tmux: bool) -> (&'static str, &'static str, &'static str)
         ("\x1bPtmux;", "\x1b\x1b", "\x1b\\")
     } else {
         ("", "\x1b", "")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_tmux_pane_origin() {
+        assert_eq!(parse_tmux_pane_origin("0,0,,,on,bottom\n"), Some((0, 0)));
+        assert_eq!(
+            parse_tmux_pane_origin("81,12,,,on,bottom\n"),
+            Some((81, 12))
+        );
+        assert_eq!(parse_tmux_pane_origin("81,12,,,on,top\n"), Some((81, 13)));
+        assert_eq!(parse_tmux_pane_origin("81,12,,,2,top\n"), Some((81, 14)));
+        assert_eq!(parse_tmux_pane_origin("81,12,,,off,top\n"), Some((81, 12)));
+        assert_eq!(parse_tmux_pane_origin("81,12,10,5,on,top\n"), Some((71, 8)));
+        assert_eq!(parse_tmux_pane_origin(""), None);
+        assert_eq!(parse_tmux_pane_origin("a,0,,,on,bottom"), None);
+    }
+
+    #[test]
+    fn test_iterm2_tmux_symbol_positions_outer_cursor() {
+        let bytes = [1, 2, 3];
+        let plain = ImageProtocol::Iterm2 { tmux: false }.prepare_image(&bytes, 2, 1);
+        let wrapped = ImageProtocol::Iterm2 { tmux: true }.prepare_image(&bytes, 2, 1);
+        let plain_seq = plain.cells()[0].symbol_at(3, 4, Some((10, 2))).into_owned();
+        let escaped_seq = plain_seq.replace('\x1b', "\x1b\x1b");
+
+        assert_eq!(
+            wrapped.cells()[0].symbol_at(3, 4, Some((10, 2))),
+            format!("\x1bPtmux;\x1b\x1b[7;14H{escaped_seq}\x1b\\")
+        );
+        assert_eq!(
+            wrapped.cells()[0].symbol_at(3, 4, None),
+            format!("\x1bPtmux;{escaped_seq}\x1b\\")
+        );
+        assert_eq!(wrapped.cells()[1].symbol_at(4, 4, Some((10, 2))), "");
     }
 }

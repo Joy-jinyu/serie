@@ -848,8 +848,9 @@ impl CommitList<'_> {
                     .take(max_graph_width)
                     .enumerate()
                 {
-                    let cell = &mut buf[(area.left() + x as u16, y)];
-                    cell.set_symbol(image_cell.symbol());
+                    let x = area.left() + x as u16;
+                    let cell = &mut buf[(x, y)];
+                    cell.set_symbol(&image_cell.symbol_at(x, y, self.ctx.tmux_pane_origin.get()));
                     cell.set_style(image_cell.style());
                     cell.set_diff_option(image_cell.diff_option());
                 }
@@ -1241,7 +1242,7 @@ fn calc_cell_widths(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{cell::Cell, path::PathBuf};
 
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
@@ -1261,7 +1262,7 @@ mod tests {
         subjects: &[&str],
         f: impl FnOnce(&mut CommitListState<'_>) -> R,
     ) -> R {
-        with_commit_list_state_and_protocol(subjects, &[], ImageProtocol::Iterm2, f)
+        with_commit_list_state_and_protocol(subjects, &[], ImageProtocol::Iterm2 { tmux: false }, f)
     }
 
     fn with_commit_list_state_and_protocol<R>(
@@ -1350,7 +1351,7 @@ mod tests {
         with_commit_list_state_and_protocol(
             &["branch", "tag"],
             &refs,
-            ImageProtocol::Iterm2,
+            ImageProtocol::Iterm2 { tmux: false },
             |state| {
                 state.select_commit_hash(tag.target());
                 tree.select_next(); // Branches -> dev
@@ -1371,7 +1372,7 @@ mod tests {
     fn test_graph_diff_preserves_neighboring_cells_and_skips_unchanged_images() {
         let subjects = ["first", "second"];
         for image_protocol in [
-            ImageProtocol::Iterm2,
+            ImageProtocol::Iterm2 { tmux: false },
             ImageProtocol::Kitty,
             ImageProtocol::KittyUnicode { tmux: false },
             ImageProtocol::KittyUnicode { tmux: true },
@@ -1385,6 +1386,7 @@ mod tests {
                     ui_config: UiConfig::default(),
                     color_theme: ColorTheme::default(),
                     image_protocol,
+                    tmux_pane_origin: Cell::new(None),
                 });
                 let list = CommitList::new(ctx);
                 // Width 2 clips the image cells. Its escape sequence must not skip the next row.
@@ -1480,7 +1482,8 @@ mod tests {
                 core_config: CoreConfig::default(),
                 ui_config,
                 color_theme: ColorTheme::default(),
-                image_protocol: ImageProtocol::Iterm2,
+                image_protocol: ImageProtocol::Iterm2 { tmux: false },
+                tmux_pane_origin: Cell::new(None),
             });
             for width in [1, 80] {
                 let area = Rect::new(0, 0, width, 3);

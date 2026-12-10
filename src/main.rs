@@ -19,7 +19,7 @@ mod mailmap_tests;
 #[cfg(test)]
 mod test_support;
 
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
@@ -99,7 +99,9 @@ impl From<Option<ImageProtocolType>> for protocol::ImageProtocol {
     fn from(protocol: Option<ImageProtocolType>) -> Self {
         match protocol {
             Some(ImageProtocolType::Auto) => protocol::auto_detect(),
-            Some(ImageProtocolType::Iterm) => protocol::ImageProtocol::Iterm2,
+            Some(ImageProtocolType::Iterm) => protocol::ImageProtocol::Iterm2 {
+                tmux: protocol::detect_tmux(),
+            },
             Some(ImageProtocolType::Kitty) => protocol::ImageProtocol::Kitty,
             Some(ImageProtocolType::KittyUnicode) => protocol::ImageProtocol::KittyUnicode {
                 tmux: protocol::detect_tmux(),
@@ -200,6 +202,7 @@ fn main() -> Result<()> {
         ui_config,
         color_theme,
         image_protocol,
+        tmux_pane_origin: Cell::new(None),
     });
 
     let ec = event::EventController::init();
@@ -225,6 +228,7 @@ fn main() -> Result<()> {
 
         if terminal.is_none() {
             terminal = Some(ratatui::init());
+            app::init_focus_reporting(image_protocol);
         }
 
         let mut app = App::new(
@@ -247,6 +251,7 @@ fn main() -> Result<()> {
     })();
 
     if terminal.is_some() {
+        app::set_focus_reporting(&image_protocol, false);
         ratatui::restore();
     }
     ret

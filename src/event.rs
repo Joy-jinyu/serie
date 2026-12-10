@@ -19,6 +19,7 @@ use crate::view::RefreshViewContext;
 pub enum AppEvent {
     Key(KeyEvent),
     Resize(usize, usize),
+    FocusGained,
     Quit,
     OpenDetail,
     CloseDetail,
@@ -130,6 +131,9 @@ impl EventController {
                         }
                         ratatui::crossterm::event::Event::Resize(w, h) => {
                             tx.send(AppEvent::Resize(w as usize, h as usize));
+                        }
+                        ratatui::crossterm::event::Event::FocusGained => {
+                            tx.send(AppEvent::FocusGained);
                         }
                         _ => {}
                     },
