@@ -186,6 +186,15 @@ The initial selection of commit when starting the application.
 
 The value specified in the command line argument takes precedence.
 
+### `core.option.refs`
+
+Glob patterns of the refs to show, such as `["origin/master", "origin/release-*"]`. Only the commits reachable from the matched refs and the primary branch are loaded. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how patterns are matched.
+
+- type: `string[]`
+- default: none (all refs are shown)
+
+The value specified in the command line argument takes precedence.
+
 ### `core.git.mailmap`
 
 Whether to resolve author and committer identities through the repository's [`.mailmap`](https://git-scm.com/docs/gitmailmap) file.

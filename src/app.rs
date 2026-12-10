@@ -68,6 +68,15 @@ pub enum Ret {
 
 pub struct RefreshRequest {
     pub context: RefreshViewContext,
+    pub ref_filter: RefFilterChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefFilterChange {
+    Keep,
+    /// Show only these full ref names (and the primary branch).
+    Apply(Vec<String>),
+    Clear,
 }
 
 #[derive(Debug)]
@@ -205,7 +214,8 @@ impl App<'_> {
                         }
                     }
 
-                    let user_event = self.ctx.keybind.get(&key);
+                    let in_refs_list = matches!(self.view, View::Refs(_));
+                    let user_event = self.ctx.keybind.get(&key, in_refs_list);
 
                     if let Some(UserEvent::Cancel) = user_event {
                         if !self.app_status.numeric_prefix.is_empty() {
@@ -303,7 +313,24 @@ impl App<'_> {
                 }
                 AppEvent::Refresh(context) => {
                     self.cleanup_graph_images()?;
-                    let request = RefreshRequest { context };
+                    let request = RefreshRequest {
+                        context,
+                        ref_filter: RefFilterChange::Keep,
+                    };
+                    return Ok(Ret::Refresh(request));
+                }
+                AppEvent::ChangeRefFilter { context, change } => {
+                    if change == RefFilterChange::Clear
+                        && self.repository.filtered_ref_names().is_none()
+                    {
+                        self.info_notification("No ref filter is applied".into());
+                        continue;
+                    }
+                    self.cleanup_graph_images()?;
+                    let request = RefreshRequest {
+                        context,
+                        ref_filter: change,
+                    };
                     return Ok(Ret::Refresh(request));
                 }
                 AppEvent::ClearStatusLine => {
@@ -404,13 +431,26 @@ impl App<'_> {
 
 impl App<'_> {
     fn render_status_line(&self, f: &mut Frame, area: Rect) {
+        let ref_filter_status = self
+            .repository
+            .filtered_ref_names()
+            .map(|names| ref_filter_status(names.len()));
         let text: Line = match &self.app_status.status_line {
             StatusLine::None => {
-                if self.app_status.numeric_prefix.is_empty() {
+                let line = if self.app_status.numeric_prefix.is_empty() {
                     Line::raw("")
                 } else {
                     Line::raw(self.app_status.numeric_prefix.as_str())
                         .fg(self.ctx.color_theme.status_input_transient_fg)
+                };
+                match &ref_filter_status {
+                    Some(status) => status_line_with_metadata(
+                        line,
+                        status,
+                        Style::default().fg(self.ctx.color_theme.status_info_fg),
+                        area.width,
+                    ),
+                    None => line,
                 }
             }
             StatusLine::Input {
@@ -494,6 +534,11 @@ impl App<'_> {
             f.set_cursor_position((x, y));
         }
     }
+}
+
+fn ref_filter_status(count: usize) -> String {
+    let unit = if count == 1 { "ref" } else { "refs" };
+    format!("filter: {count} {unit}")
 }
 
 fn split_app_areas(area: Rect) -> [Rect; 2] {
@@ -716,7 +761,13 @@ impl App<'_> {
         if let View::List(ref mut view) = self.view {
             let commit_list_state = view.take_list_state();
             let refs = self.repository.all_refs();
-            self.view = View::of_refs(commit_list_state, &refs, self.ctx.clone(), self.ec.sender());
+            self.view = View::of_refs(
+                commit_list_state,
+                &refs,
+                self.repository.filtered_ref_names(),
+                self.ctx.clone(),
+                self.ec.sender(),
+            );
         }
     }
 

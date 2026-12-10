@@ -65,6 +65,13 @@
                 "head"
               ],
               "default": "latest"
+            },
+            "refs": {
+              "type": "array",
+              "description": "Glob patterns of the refs to show, matched against short names such as `origin/release-*`. Only commits reachable from the matched refs and the primary branch are loaded. The value specified in the command line argument takes precedence.",
+              "items": {
+                "type": "string"
+              }
             }
           },
           "additionalProperties": false

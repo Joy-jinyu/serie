@@ -92,3 +92,15 @@ When specified, Serie preserves the first-parent commit spine of the specified b
 The maximum number of graph lanes shown. When the visible rows need more, the graph is truncated around the selected commit, and lane 0 stays on the leftmost column.
 
 `0` means no limit. This value overrides `ui.list.graph_max_lanes` in the config file.
+
+## --refs \<PATTERNS\>
+
+Only show the commits reachable from the refs matching the comma-separated glob patterns, for example `--refs 'origin/master,origin/release-*,v1.*'`.
+
+Patterns are matched against the short names shown in the refs list: `master` for a branch, `origin/master` for a remote branch, `v1.0` for a tag. `*` matches any characters, `/` included, and `?` matches one character. A pattern can match branches and tags at the same time.
+
+When filtering, Serie runs `git log` with the matched refs only, plus the [primary branch](#-b---primary-branch-branch) when it exists. Stashes and `HEAD` are not loaded, unless the branch `HEAD` points to is matched. Commit rows only label the matched refs and the primary branch. When no ref matches at startup, Serie exits with an error; when the refs are gone by a later refresh, it shows all refs with a warning.
+
+Inside the app, refs can be checked in the refs list with <kbd>Space</kbd> and filtered with <kbd>f</kbd>, and <kbd>F</kbd> clears the filter. The refs matched by `--refs` start checked. Refreshing keeps the filter, and the status line shows `filter: N refs` while it is applied.
+
+This value overrides `core.option.refs` in the config file. An empty value, `--refs ''`, shows all refs.

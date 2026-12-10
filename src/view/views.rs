@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use ratatui::{crossterm::event::KeyEvent, layout::Rect, Frame};
+use rustc_hash::FxHashSet;
 
 use crate::{
     app::AppContext,
@@ -156,10 +157,17 @@ impl<'a> View<'a> {
     pub fn of_refs(
         commit_list_state: CommitListState<'a>,
         refs: &[&Ref],
+        checked_ref_names: Option<&FxHashSet<String>>,
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Self {
-        View::Refs(Box::new(RefsView::new(commit_list_state, refs, ctx, tx)))
+        View::Refs(Box::new(RefsView::new(
+            commit_list_state,
+            refs,
+            checked_ref_names,
+            ctx,
+            tx,
+        )))
     }
 
     pub fn of_help(before: View<'a>, ctx: Rc<AppContext>, tx: Sender) -> Self {

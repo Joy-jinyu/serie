@@ -56,15 +56,20 @@ The default key bindings can be overridden.
 
 #### Refs List
 
-| Key                                                | Description      | Corresponding keybind            |
-| -------------------------------------------------- | ---------------- | -------------------------------- |
-| <kbd>Esc</kbd> <kbd>Backspace</kbd> <kbd>Tab</kbd> | Close refs list  | `close` `cancel` `ref_list`      |
-| <kbd>Down/Up</kbd> <kbd>j/k</kbd>                  | Move down/up     | `navigate_down` `navigate_up`    |
-| <kbd>J/K</kbd>                                     | Move down/up     | `select_down` `select_up`        |
-| <kbd>g/G</kbd>                                     | Go to top/bottom | `go_to_top` `go_to_bottom`       |
-| <kbd>Right/Left</kbd> <kbd>l/h</kbd>               | Open/Close node  | `navigate_right` `navigate_left` |
-| <kbd>R</kbd>                                       | Refresh          | `refresh`                        |
-| <kbd>c</kbd>                                       | Copy ref name    | `short_copy`                     |
+| Key                                                | Description                  | Corresponding keybind            |
+| -------------------------------------------------- | ---------------------------- | -------------------------------- |
+| <kbd>Esc</kbd> <kbd>Backspace</kbd> <kbd>Tab</kbd> | Close refs list              | `close` `cancel` `ref_list`      |
+| <kbd>Down/Up</kbd> <kbd>j/k</kbd>                  | Move down/up                 | `navigate_down` `navigate_up`    |
+| <kbd>J/K</kbd>                                     | Move down/up                 | `select_down` `select_up`        |
+| <kbd>g/G</kbd>                                     | Go to top/bottom             | `go_to_top` `go_to_bottom`       |
+| <kbd>Right/Left</kbd> <kbd>l/h</kbd>               | Open/Close node              | `navigate_right` `navigate_left` |
+| <kbd>R</kbd>                                       | Refresh                      | `refresh`                        |
+| <kbd>c</kbd>                                       | Copy ref name                | `short_copy`                     |
+| <kbd>Space</kbd>                                   | Check/uncheck ref for filter | `ref_check_toggle`               |
+| <kbd>f</kbd>                                       | Show only checked refs       | `ref_filter_apply`               |
+| <kbd>F</kbd>                                       | Clear ref filter             | `ref_filter_clear`               |
+
+The keys of `ref_check_toggle`, `ref_filter_apply` and `ref_filter_clear` only work in the refs list, where their default keys take precedence over the default bindings of the same keys (<kbd>Space</kbd> still pages down in the commit list). A key you bind in the config file replaces these defaults everywhere. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how the filter works.
 
 #### User Command
 

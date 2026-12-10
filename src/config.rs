@@ -133,6 +133,7 @@ pub struct CoreOptionConfig {
     pub graph_style: Option<GraphStyle>,
     pub graph_antialias: Option<bool>,
     pub initial_selection: Option<InitialSelection>,
+    pub refs: Option<Vec<String>>,
 }
 
 #[optional(derives = [Deserialize])]
@@ -480,6 +481,7 @@ mod tests {
                     graph_style: None,
                     graph_antialias: None,
                     initial_selection: None,
+                    refs: None,
                 },
                 git: CoreGitConfig { mailmap: false },
                 search: CoreSearchConfig {
@@ -575,6 +577,7 @@ mod tests {
             graph_style = "angular"
             graph_antialias = true
             initial_selection = "head"
+            refs = ["origin/master", "v1.*"]
             [core.git]
             mailmap = true
             [core.search]
@@ -622,6 +625,7 @@ mod tests {
                     graph_style: Some(GraphStyle::Angular),
                     graph_antialias: Some(true),
                     initial_selection: Some(InitialSelection::Head),
+                    refs: Some(vec!["origin/master".into(), "v1.*".into()]),
                 },
                 git: CoreGitConfig { mailmap: true },
                 search: CoreSearchConfig {
@@ -743,6 +747,7 @@ mod tests {
                     graph_style: None,
                     graph_antialias: None,
                     initial_selection: None,
+                    refs: None,
                 },
                 git: CoreGitConfig { mailmap: false },
                 search: CoreSearchConfig {

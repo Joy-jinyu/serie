@@ -293,6 +293,9 @@ fn build_lines(
         (vec![UserEvent::NavigateLeft], "Close node".into()),
         (vec![UserEvent::Refresh], "Refresh".into()),
         (vec![UserEvent::ShortCopy], "Copy ref name".into()),
+        (vec![UserEvent::RefCheckToggle], "Check/uncheck ref for filter".into()),
+        (vec![UserEvent::RefFilterApply], "Show only checked refs".into()),
+        (vec![UserEvent::RefFilterClear], "Clear ref filter".into()),
     ];
     let (refs_key_lines, refs_value_lines) = build_block_lines("Refs List:", refs_helps, color_theme, keybind);
     

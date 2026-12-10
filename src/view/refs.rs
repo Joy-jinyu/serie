@@ -5,9 +5,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     Frame,
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
-    app::AppContext,
+    app::{AppContext, RefFilterChange},
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::Ref,
     view::{ListRefreshViewContext, RefreshViewContext, RefsRefreshViewContext},
@@ -30,12 +31,17 @@ impl<'a> RefsView<'a> {
     pub fn new(
         commit_list_state: CommitListState<'a>,
         refs: &[&Ref],
+        checked_ref_names: Option<&FxHashSet<String>>,
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> RefsView<'a> {
+        let mut ref_list_state = RefListState::new(refs);
+        if let Some(names) = checked_ref_names {
+            ref_list_state.check_refs(names);
+        }
         RefsView {
             commit_list_state: Some(commit_list_state),
-            ref_list_state: RefListState::new(refs),
+            ref_list_state,
             ctx,
             tx,
         }
@@ -88,6 +94,15 @@ impl<'a> RefsView<'a> {
             }
             UserEvent::Refresh => {
                 self.refresh();
+            }
+            UserEvent::RefCheckToggle => {
+                self.ref_list_state.toggle_selected_check();
+            }
+            UserEvent::RefFilterApply => {
+                self.apply_ref_filter();
+            }
+            UserEvent::RefFilterClear => {
+                self.change_ref_filter(RefFilterChange::Clear);
             }
             _ => {}
         }
@@ -171,7 +186,27 @@ impl<'a> RefsView<'a> {
         self.tx.send(AppEvent::CopyToClipboard { name, value });
     }
 
+    fn apply_ref_filter(&self) {
+        let names = self.ref_list_state.checked_ref_names();
+        if names.is_empty() {
+            self.tx.send(AppEvent::NotifyWarn(
+                "No refs checked, check refs to filter first".into(),
+            ));
+            return;
+        }
+        self.change_ref_filter(RefFilterChange::Apply(names));
+    }
+
+    fn change_ref_filter(&self, change: RefFilterChange) {
+        let context = self.refresh_context();
+        self.tx.send(AppEvent::ChangeRefFilter { context, change });
+    }
+
     pub fn refresh(&self) {
+        self.tx.send(AppEvent::Refresh(self.refresh_context()));
+    }
+
+    fn refresh_context(&self) -> RefreshViewContext {
         let list_state = self.as_list_state();
         let list_context = ListRefreshViewContext::from(list_state);
         let (tree_selected, tree_opened) = self.ref_list_state.current_tree_status();
@@ -179,11 +214,10 @@ impl<'a> RefsView<'a> {
             selected: tree_selected,
             opened: tree_opened,
         };
-        let context = RefreshViewContext::Refs {
+        RefreshViewContext::Refs {
             list_context,
             refs_context,
-        };
-        self.tx.send(AppEvent::Refresh(context));
+        }
     }
 
     pub fn reset_refs_with(&mut self, refs_context: RefsRefreshViewContext) {

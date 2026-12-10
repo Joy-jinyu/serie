@@ -67,6 +67,14 @@ impl<'a> GitRepository<'a> {
         self.run(&["branch", "-D", branch_name], "");
     }
 
+    pub fn tag(&self, tag_name: &str) {
+        self.run(&["tag", tag_name], "");
+    }
+
+    pub fn update_ref(&self, ref_name: &str, target: &str) {
+        self.run(&["update-ref", ref_name, target], "");
+    }
+
     pub fn stash(&self, date: &str) {
         let dummy_file_path = self.path.join("stash.txt");
         std::fs::File::create(dummy_file_path).unwrap();

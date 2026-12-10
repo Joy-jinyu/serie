@@ -35,6 +35,11 @@ fuzzy_toggle = ["ctrl-x"]
 mark_toggle = ["m"]
 refresh = ["shift-r"]
 
+# refs list only, these keys win over the other bindings there
+ref_check_toggle = ["space"]
+ref_filter_apply = ["f"]
+ref_filter_clear = ["shift-f"]
+
 user_command_1 = ["d"]
 
 # copy part of information, ex: copy the short commit hash not all

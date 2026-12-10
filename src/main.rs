@@ -17,6 +17,10 @@ mod widget;
 mod mailmap_tests;
 
 #[cfg(test)]
+#[path = "tests/ref_filter.rs"]
+mod ref_filter_tests;
+
+#[cfg(test)]
 mod test_support;
 
 use std::{cell::Cell, path::PathBuf, rc::Rc};
@@ -76,6 +80,10 @@ struct Args {
     /// Maximum number of graph lanes shown, 0 for no limit [default: 0]
     #[arg(long, value_name = "N")]
     graph_max_lanes: Option<u16>,
+
+    /// Only show the refs matching these comma-separated glob patterns, plus the primary branch
+    #[arg(long, value_name = "PATTERNS", value_delimiter = ',')]
+    refs: Option<Vec<String>>,
 }
 
 impl Args {
@@ -178,6 +186,20 @@ impl From<Option<InitialSelection>> for app::InitialSelection {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Ref patterns from the command line, or else the config file. None or only empty patterns mean no filter.
+fn initial_ref_selection(
+    args_refs: Option<Vec<String>>,
+    config_refs: Option<Vec<String>>,
+) -> Option<git::RefSelection> {
+    let patterns: Vec<String> = args_refs
+        .or(config_refs)?
+        .into_iter()
+        .map(|pattern| pattern.trim().to_string())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
+    (!patterns.is_empty()).then_some(git::RefSelection::Patterns(patterns))
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let (core_config, ui_config, graph_config, color_theme, keybind_patch) = config::load()?;
@@ -206,6 +228,13 @@ fn main() -> Result<()> {
         .into();
     let mailmap = core_config.git.mailmap;
     let primary_branch = args.primary_branch.filter(|s| !s.is_empty());
+    let mut ref_filter =
+        initial_ref_selection(args.refs, core_config.option.refs.clone()).map(|selection| {
+            git::RefFilter {
+                selection,
+                primary_branch: primary_branch.clone(),
+            }
+        });
 
     let graph_color_set = color::GraphColorSet::new(&graph_config.color);
 
@@ -224,7 +253,27 @@ fn main() -> Result<()> {
     let mut terminal = None;
 
     let ret: Result<()> = (|| loop {
-        let repository = git::Repository::load(&ctx.repository_path, order, max_count, mailmap)?;
+        let repository = match git::Repository::load(
+            &ctx.repository_path,
+            order,
+            max_count,
+            mailmap,
+            ref_filter.as_ref(),
+        ) {
+            Ok(repository) => repository,
+            // Refs selected inside the app may be gone by the time they are loaded.
+            Err(err)
+                if terminal.is_some()
+                    && err.is::<git::NoMatchingRefs>()
+                    && ref_filter.take().is_some() =>
+            {
+                ec.send(event::AppEvent::NotifyWarn(format!(
+                    "{err}, showing all refs"
+                )));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
         let graph = graph::calc_graph(&repository, primary_branch.as_deref());
 
@@ -260,6 +309,18 @@ fn main() -> Result<()> {
             }
             Ret::Refresh(request) => {
                 refresh_view_context = Some(request.context);
+                match request.ref_filter {
+                    app::RefFilterChange::Keep => {}
+                    app::RefFilterChange::Apply(names) => {
+                        ref_filter = Some(git::RefFilter {
+                            selection: git::RefSelection::Names(names),
+                            primary_branch: primary_branch.clone(),
+                        });
+                    }
+                    app::RefFilterChange::Clear => {
+                        ref_filter = None;
+                    }
+                }
             }
         }
     })();

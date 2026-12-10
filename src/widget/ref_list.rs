@@ -6,11 +6,12 @@ use ratatui::{
     style::Style,
     widgets::{Block, Borders, Padding, StatefulWidget},
 };
+use rustc_hash::FxHashSet;
 use semver::Version;
 
 use crate::{
     app::AppContext,
-    git::{Ref, RefKey, RefKind},
+    git::{full_ref_name, Ref, RefKey, RefKind},
 };
 
 const TREE_BRANCH_ROOT_IDENT: &str = "__branches__";
@@ -23,9 +24,14 @@ const TREE_REMOTE_ROOT_TEXT: &str = "Remotes";
 const TREE_TAG_ROOT_TEXT: &str = "Tags";
 const TREE_STASH_ROOT_TEXT: &str = "Stashes";
 
+const CHECKED_SYMBOL: &str = "✓ ";
+
 #[derive(Debug)]
 pub struct RefListState {
     roots: Vec<RefTreeNode>,
+    /// Refs that can be checked for the ref filter: branches, remote branches and tags.
+    checkable: FxHashSet<(RefKind, String)>,
+    checked: FxHashSet<(RefKind, String)>,
     visible_rows: Vec<VisibleRefRow>,
     selected: Vec<String>,
     opened: HashSet<Vec<String>>,
@@ -37,8 +43,15 @@ impl RefListState {
     pub fn new(refs: &[&Ref]) -> Self {
         let selected = vec![TREE_BRANCH_ROOT_IDENT.into()];
         let opened = HashSet::from([selected.clone()]);
+        let checkable = refs
+            .iter()
+            .filter(|r| r.kind() != RefKind::Stash)
+            .map(|r| (r.kind(), r.name().to_string()))
+            .collect();
         let mut state = Self {
             roots: build_ref_tree_nodes(refs),
+            checkable,
+            checked: FxHashSet::default(),
             visible_rows: Vec::new(),
             selected,
             opened,
@@ -97,17 +110,49 @@ impl RefListState {
     }
 
     pub fn selected_ref_key(&self) -> Option<RefKey<'_>> {
-        let [root, .., name] = self.selected.as_slice() else {
-            return None;
+        ref_key_of(&self.selected)
+    }
+
+    /// Checks the refs whose full names are given, such as `refs/heads/master`.
+    pub fn check_refs(&mut self, full_names: &FxHashSet<String>) {
+        self.checked = self
+            .checkable
+            .iter()
+            .filter(|(kind, name)| {
+                full_ref_name(*kind, name).is_some_and(|full_name| full_names.contains(&full_name))
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// Checks or unchecks the selected ref. Category and directory nodes and stashes are left alone.
+    pub fn toggle_selected_check(&mut self) {
+        let Some((kind, name)) = self.selected_ref_key() else {
+            return;
         };
-        let kind = match root.as_str() {
-            TREE_BRANCH_ROOT_IDENT => RefKind::Branch,
-            TREE_REMOTE_ROOT_IDENT => RefKind::RemoteBranch,
-            TREE_TAG_ROOT_IDENT => RefKind::Tag,
-            TREE_STASH_ROOT_IDENT => RefKind::Stash,
-            _ => return None,
-        };
-        Some((kind, name))
+        let key = (kind, name.to_string());
+        if !self.checkable.contains(&key) {
+            return;
+        }
+        if !self.checked.remove(&key) {
+            self.checked.insert(key);
+        }
+    }
+
+    /// Full names of the checked refs, sorted.
+    pub fn checked_ref_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .checked
+            .iter()
+            .filter_map(|(kind, name)| full_ref_name(*kind, name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn is_checked(&self, identifier: &[String]) -> bool {
+        ref_key_of(identifier)
+            .is_some_and(|(kind, name)| self.checked.contains(&(kind, name.to_string())))
     }
 
     pub fn selected_branch(&self) -> Option<String> {
@@ -163,6 +208,20 @@ impl RefListState {
         self.visible_rows.clear();
         collect_visible_rows(&self.roots, &self.opened, &[], &mut self.visible_rows);
     }
+}
+
+fn ref_key_of(identifier: &[String]) -> Option<RefKey<'_>> {
+    let [root, .., name] = identifier else {
+        return None;
+    };
+    let kind = match root.as_str() {
+        TREE_BRANCH_ROOT_IDENT => RefKind::Branch,
+        TREE_REMOTE_ROOT_IDENT => RefKind::RemoteBranch,
+        TREE_TAG_ROOT_IDENT => RefKind::Tag,
+        TREE_STASH_ROOT_IDENT => RefKind::Stash,
+        _ => return None,
+    };
+    Some((kind, name))
 }
 
 #[derive(Debug)]
@@ -245,7 +304,11 @@ impl StatefulWidget for RefList {
         {
             let y = inner.y + line as u16;
             let symbol = if !row.has_children {
-                "  "
+                if state.is_checked(&row.identifier) {
+                    CHECKED_SYMBOL
+                } else {
+                    "  "
+                }
             } else if state.opened.contains(&row.identifier) {
                 "▾ "
             } else {

@@ -6,7 +6,7 @@ use std::{
 };
 
 use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Result;
 
@@ -101,6 +101,64 @@ impl Ref {
             Ref::Stash { target, .. } => target,
         }
     }
+
+    /// Full name such as `refs/heads/master`, or `None` for a stash.
+    pub fn full_name(&self) -> Option<String> {
+        full_ref_name(self.kind(), self.name())
+    }
+}
+
+/// Full name of a branch, remote branch or tag from its short name. Stashes have none.
+pub fn full_ref_name(kind: RefKind, name: &str) -> Option<String> {
+    let prefix = match kind {
+        RefKind::Branch => "refs/heads/",
+        RefKind::RemoteBranch => "refs/remotes/",
+        RefKind::Tag => "refs/tags/",
+        RefKind::Stash => return None,
+    };
+    Some(format!("{prefix}{name}"))
+}
+
+/// Which refs to load commits from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefSelection {
+    /// Glob patterns (`*`, `?`) matched against short names such as `origin/release-*`.
+    Patterns(Vec<String>),
+    /// Full ref names such as `refs/heads/master`.
+    Names(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefFilter {
+    pub selection: RefSelection,
+    /// Always loaded and labelled too, when the local branch exists.
+    pub primary_branch: Option<String>,
+}
+
+/// Returned by [`Repository::load`] when a ref filter selects no existing ref.
+pub struct NoMatchingRefs;
+
+impl std::fmt::Display for NoMatchingRefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no refs match the ref filter")
+    }
+}
+
+// `main` prints errors with `Debug`, so show the message there too.
+impl std::fmt::Debug for NoMatchingRefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for NoMatchingRefs {}
+
+#[derive(Debug)]
+struct AppliedRefFilter {
+    /// Full names the filter selected, without the primary branch.
+    selected: FxHashSet<String>,
+    /// Full names passed to `git log` and shown as labels: `selected` plus the primary branch.
+    shown: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +190,7 @@ pub struct Repository {
     head: Head,
     // to preserve order of the original commits from `git log`, we store the commit hashes
     commit_hashes: Vec<CommitHash>,
+    ref_filter: Option<AppliedRefFilter>,
 }
 
 impl Repository {
@@ -140,18 +199,39 @@ impl Repository {
         sort: SortCommit,
         max_count: Option<usize>,
         mailmap: bool,
+        ref_filter: Option<&RefFilter>,
     ) -> Result<Self> {
         check_git_repository(path)?;
 
         let (mut ref_map, head) = load_refs(path);
 
-        let stashes = load_all_stashes(path, mailmap);
-        let commits = load_all_commits(path, sort, &head, &stashes, max_count, mailmap);
+        let applied_filter = ref_filter
+            .map(|filter| apply_ref_filter(&ref_map, filter))
+            .transpose()?;
+
+        let commits = match &applied_filter {
+            None => {
+                let stashes = load_all_stashes(path, mailmap);
+                let revisions = LogRevisions::All {
+                    head: &head,
+                    stashes: &stashes,
+                };
+                let commits = load_all_commits(path, sort, revisions, max_count, mailmap);
+                merge_stashes_to_commits(commits, stashes)
+            }
+            Some(filter) => {
+                let revisions = LogRevisions::Refs(&filter.shown);
+                load_all_commits(path, sort, revisions, max_count, mailmap)
+            }
+        };
         if commits.is_empty() {
+            // e.g. only tags pointing to a tree were selected
+            if applied_filter.is_some() {
+                return Err(NoMatchingRefs.into());
+            }
             return Err("no commits in the repository".into());
         }
 
-        let commits = merge_stashes_to_commits(commits, stashes);
         let commit_hashes = commits.iter().map(|c| c.commit_hash.clone()).collect();
 
         let children_map = build_children_map(&commits);
@@ -160,14 +240,16 @@ impl Repository {
         let stash_ref_map = load_stashes_as_refs(path);
         merge_ref_maps(&mut ref_map, stash_ref_map);
 
-        Ok(Self::new(
+        let mut repository = Self::new(
             path.to_path_buf(),
             commit_map,
             children_map,
             ref_map,
             head,
             commit_hashes,
-        ))
+        );
+        repository.ref_filter = applied_filter;
+        Ok(repository)
     }
 
     pub fn new(
@@ -185,6 +267,7 @@ impl Repository {
             ref_map,
             head,
             commit_hashes,
+            ref_filter: None,
         }
     }
 
@@ -206,15 +289,34 @@ impl Repository {
             .unwrap_or_default()
     }
 
+    /// Refs labelled on the commit. With a ref filter, only the filtered refs and the primary branch.
     pub fn refs(&self, commit_hash: &CommitHash) -> Vec<&Ref> {
         self.ref_map
             .get(commit_hash)
-            .map(|refs| refs.iter().collect::<Vec<&Ref>>())
+            .map(|refs| {
+                refs.iter()
+                    .filter(|r| self.is_ref_shown(r))
+                    .collect::<Vec<&Ref>>()
+            })
             .unwrap_or_default()
     }
 
+    /// Every ref in the repository, whether filtered out or not.
     pub fn all_refs(&self) -> Vec<&Ref> {
         self.ref_map.values().flatten().collect()
+    }
+
+    /// Full names selected by the applied ref filter, without the primary branch.
+    pub fn filtered_ref_names(&self) -> Option<&FxHashSet<String>> {
+        self.ref_filter.as_ref().map(|filter| &filter.selected)
+    }
+
+    fn is_ref_shown(&self, r: &Ref) -> bool {
+        let Some(filter) = &self.ref_filter else {
+            return true;
+        };
+        r.full_name()
+            .is_some_and(|full_name| filter.shown.contains(&full_name))
     }
 
     pub fn head(&self) -> &Head {
@@ -258,11 +360,86 @@ fn check_git_repository(path: &Path) -> Result<()> {
     }
 }
 
+fn apply_ref_filter(ref_map: &RefMap, filter: &RefFilter) -> Result<AppliedRefFilter> {
+    let candidates = ref_map
+        .values()
+        .flatten()
+        .filter_map(|r| r.full_name().map(|full_name| (r, full_name)));
+    let selected: FxHashSet<String> = match &filter.selection {
+        RefSelection::Patterns(patterns) => candidates
+            .filter(|(r, _)| patterns.iter().any(|pattern| glob_match(pattern, r.name())))
+            .map(|(_, full_name)| full_name)
+            .collect(),
+        RefSelection::Names(names) => candidates
+            .map(|(_, full_name)| full_name)
+            .filter(|full_name| names.contains(full_name))
+            .collect(),
+    };
+
+    if selected.is_empty() {
+        return Err(NoMatchingRefs.into());
+    }
+
+    let primary = filter.primary_branch.as_deref().and_then(|branch| {
+        ref_map
+            .values()
+            .flatten()
+            .any(|r| matches!(r, Ref::Branch { name, .. } if name == branch))
+            .then(|| full_ref_name(RefKind::Branch, branch))
+            .flatten()
+    });
+
+    let mut shown: Vec<String> = selected.iter().cloned().chain(primary).collect();
+    shown.sort();
+    shown.dedup();
+
+    Ok(AppliedRefFilter { selected, shown })
+}
+
+/// Matches `*` (any characters, `/` included) and `?` (one character); everything else literally.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    // Position after the last `*` and the text position it is currently matched up to.
+    let mut backtrack: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                backtrack = Some((p + 1, t));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match backtrack {
+                Some((star_p, star_t)) => {
+                    backtrack = Some((star_p, star_t + 1));
+                    p = star_p;
+                    t = star_t + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+enum LogRevisions<'a> {
+    /// Every branch, remote branch and tag, plus the stash bases and HEAD.
+    All {
+        head: &'a Head,
+        stashes: &'a [Commit],
+    },
+    /// Only these full ref names.
+    Refs(&'a [String]),
+}
+
 fn load_all_commits(
     path: &Path,
     sort: SortCommit,
-    head: &Head,
-    stashes: &[Commit],
+    revisions: LogRevisions,
     max_count: Option<usize>,
     mailmap: bool,
 ) -> Vec<Commit> {
@@ -277,20 +454,27 @@ fn load_all_commits(
     .arg("--date=iso-strict")
     .arg("-z"); // use NUL as a delimiter
 
-    // exclude stashes and other refs
-    cmd.arg("--branches").arg("--remotes").arg("--tags");
+    if let LogRevisions::All { head, stashes } = revisions {
+        // exclude stashes and other refs
+        cmd.arg("--branches").arg("--remotes").arg("--tags");
 
-    // commits that are reachable from the stashes
-    stashes.iter().for_each(|stash| {
-        cmd.arg(stash.parent_commit_hashes[0].as_str());
-    });
+        // commits that are reachable from the stashes
+        stashes.iter().for_each(|stash| {
+            cmd.arg(stash.parent_commit_hashes[0].as_str());
+        });
 
-    if !matches!(head, Head::None) {
-        cmd.arg("HEAD");
+        if !matches!(head, Head::None) {
+            cmd.arg("HEAD");
+        }
     }
 
     if let Some(n) = max_count {
         cmd.arg("--max-count").arg(n.to_string());
+    }
+
+    if let LogRevisions::Refs(names) = revisions {
+        // `--` keeps a ref name from being read as a path
+        cmd.args(names).arg("--");
     }
 
     cmd.current_dir(path).stdout(Stdio::piped());
