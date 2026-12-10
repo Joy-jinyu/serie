@@ -222,7 +222,6 @@ impl EventController {
         }
     }
 
-    #[cfg(test)]
     pub fn try_recv(&self) -> Option<AppEvent> {
         self.rx.rx.try_recv().ok()
     }

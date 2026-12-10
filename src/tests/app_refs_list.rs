@@ -21,13 +21,13 @@ use crate::{
     test_support::git::GitRepository,
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
 /// One run of the app over a freshly loaded repository, like one turn of the loop in `main`.
-fn with_app<R>(
+pub(super) fn with_app<R>(
     repository: &Repository,
     request: Option<RefreshRequest>,
     f: impl FnOnce(&mut Session) -> R,
@@ -79,10 +79,10 @@ fn with_app<R>(
     f(&mut session)
 }
 
-struct Session<'s, 'a> {
-    app: &'s mut App<'a>,
-    ec: &'s EventController,
-    terminal: Terminal<TestBackend>,
+pub(super) struct Session<'s, 'a> {
+    pub(super) app: &'s mut App<'a>,
+    pub(super) ec: &'s EventController,
+    pub(super) terminal: Terminal<TestBackend>,
 }
 
 impl Session<'_, '_> {
@@ -105,7 +105,7 @@ impl Session<'_, '_> {
     }
 
     /// Rendered rows: the refs list text when it is open, and the status line last.
-    fn render(&mut self) -> Vec<String> {
+    pub(super) fn render(&mut self) -> Vec<String> {
         let app = &mut *self.app;
         self.terminal
             .draw(|f| {

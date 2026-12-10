@@ -118,6 +118,8 @@ pub struct App<'a> {
     ec: &'a EventController,
     /// Checked refs (full names) kept while the refs list is closed. `None` follows the applied filter.
     ref_checks: Option<FxHashSet<String>>,
+    /// An event taken from the queue that ended a batch; it is handled after the next frame.
+    held_event: Option<AppEvent>,
 }
 
 impl<'a> App<'a> {
@@ -170,6 +172,7 @@ impl<'a> App<'a> {
             ctx,
             ec,
             ref_checks,
+            held_event: None,
         };
 
         if let Some(warning) = &graph.warning {
@@ -200,9 +203,33 @@ impl App<'_> {
             // Keep image deletion, uploads, and text updates in the same frame.
             // Preparation and event handling stay outside the synchronized update.
             io::stdout().sync_update(|_| self.draw(terminal))??;
-            let event = self.ec.recv();
-            if let Some(ret) = self.handle_app_event(event)? {
+            if let Some(ret) = self.handle_pending_events()? {
                 return Ok(ret);
+            }
+        }
+    }
+
+    /// Waits for an event and handles it. Keys already queued behind a key are handled too
+    /// while the commit list is shown, so a held key is drawn once instead of frame by frame.
+    /// Other views size and clamp their scrolling when drawn, and other events can change what
+    /// the next key does, so they end the batch and the event that follows waits for a frame.
+    fn handle_pending_events(&mut self) -> Result<Option<Ret>, std::io::Error> {
+        let mut event = self.held_event.take().unwrap_or_else(|| self.ec.recv());
+        loop {
+            let is_key = matches!(event, AppEvent::Key(_));
+            if let Some(ret) = self.handle_app_event(event)? {
+                return Ok(Some(ret));
+            }
+            if !is_key || !matches!(self.view, View::List(_)) {
+                return Ok(None);
+            }
+            match self.ec.try_recv() {
+                Some(next @ AppEvent::Key(_)) => event = next,
+                Some(next) => {
+                    self.held_event = Some(next);
+                    return Ok(None);
+                }
+                None => return Ok(None),
             }
         }
     }
@@ -1094,6 +1121,10 @@ fn build_external_command_parameters<'a>(
 #[cfg(test)]
 #[path = "tests/app_refs_list.rs"]
 mod refs_list_tests;
+
+#[cfg(test)]
+#[path = "tests/app_events.rs"]
+mod events_tests;
 
 #[cfg(test)]
 mod tests {
