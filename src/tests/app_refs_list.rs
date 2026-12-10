@@ -32,9 +32,23 @@ pub(super) fn with_app<R>(
     request: Option<RefreshRequest>,
     f: impl FnOnce(&mut Session) -> R,
 ) -> R {
+    with_app_using(
+        repository,
+        request,
+        ImageProtocol::Iterm2 { tmux: false },
+        f,
+    )
+}
+
+/// `with_app` with the given image protocol.
+pub(super) fn with_app_using<R>(
+    repository: &Repository,
+    request: Option<RefreshRequest>,
+    image_protocol: ImageProtocol,
+    f: impl FnOnce(&mut Session) -> R,
+) -> R {
     let graph = calc_graph(repository, None);
     let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
-    let image_protocol = ImageProtocol::Iterm2 { tmux: false };
     let graph_image_manager = GraphImageManager::new(
         &graph,
         &graph_color_set,

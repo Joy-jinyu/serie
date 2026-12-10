@@ -7,6 +7,7 @@ use std::{
 
 use ratatui::{
     backend::Backend,
+    buffer::CellDiffOption,
     crossterm::{
         event::{DisableFocusChange, EnableFocusChange, KeyCode, KeyEvent},
         execute, SynchronizedUpdate,
@@ -674,6 +675,18 @@ impl App<'_> {
             self.render(f);
             let area = area.intersection(f.area());
             let buf = f.buffer_mut();
+            // An image starting above `area` and reaching into it would be sent before the blanks
+            // and lose its part in `area`. Blank its first cell too, so the next draw sends it.
+            let skipped = |cell: &ratatui::buffer::Cell| cell.diff_option == CellDiffOption::Skip;
+            for x in area.left()..area.right() {
+                if area.is_empty() || !skipped(&buf[(x, area.top())]) {
+                    continue;
+                }
+                let start = (0..area.top()).rev().find(|&y| !skipped(&buf[(x, y)]));
+                if let Some(y) = start.filter(|&y| buf[(x, y)].symbol().starts_with('\x1b')) {
+                    buf[(x, y)].reset();
+                }
+            }
             for position in area.positions() {
                 buf[position].reset();
             }
