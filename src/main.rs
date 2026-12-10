@@ -284,50 +284,57 @@ fn main() -> Result<()> {
 
         let cell_width_type = check::decide_cell_width_type(&graph, graph_width)?;
 
-        let graph_image_manager = GraphImageManager::new(
-            &graph,
-            &graph_color_set,
-            cell_width_type,
-            graph_style,
-            graph_antialias,
-            graph_image_width_mode,
-            image_protocol,
-        );
-
         if terminal.is_none() {
             terminal = Some(ratatui::init());
             app::init_focus_reporting(image_protocol);
         }
 
-        let mut app = App::new(
-            &repository,
-            graph_image_manager,
-            &graph_color_set,
-            initial_selection,
-            ref_checks.take(),
-            ctx.clone(),
-            &ec,
-        );
+        // A refresh that finds the repository unchanged runs a new app on the same graph.
+        let ref_filter_change = loop {
+            let graph_image_manager = GraphImageManager::new(
+                &graph,
+                &graph_color_set,
+                cell_width_type,
+                graph_style,
+                graph_antialias,
+                graph_image_width_mode,
+                image_protocol,
+            );
 
-        match app.run(terminal.as_mut().unwrap(), refresh_view_context)? {
-            Ret::Quit => {
-                break Ok(());
-            }
-            Ret::Refresh(request) => {
-                refresh_view_context = Some(request.context);
-                ref_checks = request.ref_checks;
-                match request.ref_filter {
-                    app::RefFilterChange::Keep => {}
-                    app::RefFilterChange::Apply(names) => {
-                        ref_filter = Some(git::RefFilter {
-                            selection: git::RefSelection::Names(names),
-                            primary_branch: primary_branch.clone(),
-                        });
-                    }
-                    app::RefFilterChange::Clear => {
-                        ref_filter = None;
+            let mut app = App::new(
+                &repository,
+                graph_image_manager,
+                &graph_color_set,
+                initial_selection,
+                ref_checks.take(),
+                ctx.clone(),
+                &ec,
+            );
+
+            match app.run(terminal.as_mut().unwrap(), refresh_view_context.take())? {
+                Ret::Quit => return Ok(()),
+                Ret::Refresh(request) => {
+                    refresh_view_context = Some(request.context);
+                    ref_checks = request.ref_checks;
+                    if request.ref_filter != app::RefFilterChange::Keep
+                        || !repository.is_unchanged()
+                    {
+                        break request.ref_filter;
                     }
                 }
+            }
+        };
+
+        match ref_filter_change {
+            app::RefFilterChange::Keep => {}
+            app::RefFilterChange::Apply(names) => {
+                ref_filter = Some(git::RefFilter {
+                    selection: git::RefSelection::Names(names),
+                    primary_branch: primary_branch.clone(),
+                });
+            }
+            app::RefFilterChange::Clear => {
+                ref_filter = None;
             }
         }
     })();

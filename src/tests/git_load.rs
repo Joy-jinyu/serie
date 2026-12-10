@@ -1,4 +1,4 @@
-use std::{path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use rstest::rstest;
 
@@ -16,6 +16,32 @@ fn load(path: &Path, mailmap: bool, filter: Option<RefFilter>) -> crate::Result<
         None,
         mailmap,
         filter.as_ref(),
+    )
+}
+
+/// Everything the app shows from a loaded repository: commits in order, refs and HEAD.
+fn snapshot(repository: &Repository) -> String {
+    let mut refs: Vec<String> = repository
+        .all_refs()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    refs.sort();
+    let labels: Vec<String> = repository
+        .all_commits()
+        .iter()
+        .map(|c| format!("{:?}", repository.refs(&c.commit_hash)))
+        .collect();
+    let mut filtered: Option<Vec<&String>> = repository
+        .filtered_ref_names()
+        .map(|names| names.iter().collect());
+    if let Some(names) = &mut filtered {
+        names.sort();
+    }
+    format!(
+        "{:#?}\n{refs:#?}\n{labels:#?}\n{:?}\n{filtered:?}",
+        repository.all_commits(),
+        repository.head(),
     )
 }
 
@@ -46,6 +72,275 @@ fn release_filter() -> Option<RefFilter> {
         selection: RefSelection::Patterns(vec!["release-*".into()]),
         primary_branch: None,
     })
+}
+
+#[rstest]
+#[case::all_refs(None)]
+#[case::filtered(release_filter())]
+fn unchanged_repository_loads_the_same(#[case] filter: Option<RefFilter>) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+
+    let repository = load(dir.path(), false, filter.clone())?;
+
+    assert!(repository.is_unchanged());
+    assert_eq!(
+        snapshot(&repository),
+        snapshot(&load(dir.path(), false, filter)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn packing_refs_changes_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), false, None)?;
+
+    git(dir.path(), &["pack-refs", "--all"]);
+
+    assert!(repository.is_unchanged());
+    assert_eq!(
+        snapshot(&repository),
+        snapshot(&load(dir.path(), false, None)?)
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::new_branch(&["branch", "new-branch", "master"])]
+#[case::deleted_branch(&["branch", "-D", "release-1"])]
+#[case::moved_branch(&["branch", "-f", "release-1", "master"])]
+#[case::new_tag(&["tag", "v3.0", "release-1"])]
+#[case::new_remote_branch(&["update-ref", "refs/remotes/origin/new", "release-1"])]
+#[case::new_commit(&["commit", "--allow-empty", "-m", "new"])]
+#[case::detached_head(&["checkout", "--detach"])]
+#[case::dropped_stash(&["stash", "drop"])]
+fn ref_head_or_stash_changes_need_a_reload(#[case] args: &[&str]) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), false, None)?;
+
+    git(dir.path(), args);
+
+    assert!(!repository.is_unchanged());
+    let reloaded = load(dir.path(), false, None)?;
+    assert_ne!(snapshot(&reloaded), snapshot(&repository));
+    assert!(reloaded.is_unchanged());
+    Ok(())
+}
+
+#[test]
+fn head_on_another_branch_at_the_same_commit_needs_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    git(dir.path(), &["branch", "twin"]);
+    let repository = load(dir.path(), false, None)?;
+
+    git(dir.path(), &["checkout", "twin"]);
+
+    assert!(!repository.is_unchanged());
+    assert_ne!(
+        snapshot(&load(dir.path(), false, None)?),
+        snapshot(&repository)
+    );
+    Ok(())
+}
+
+#[test]
+fn new_stash_needs_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), false, None)?;
+
+    fs::write(dir.path().join("another.txt"), "x")?;
+    git(dir.path(), &["stash", "--include-untracked"]);
+
+    assert!(!repository.is_unchanged());
+    assert_ne!(
+        snapshot(&load(dir.path(), false, None)?),
+        snapshot(&repository)
+    );
+    Ok(())
+}
+
+#[test]
+fn dropping_an_older_stash_needs_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    fs::write(dir.path().join("another.txt"), "x")?;
+    git(dir.path(), &["stash", "--include-untracked"]);
+    let repository = load(dir.path(), false, None)?;
+
+    // `refs/stash` still points to the newest stash.
+    git(dir.path(), &["stash", "drop", "stash@{1}"]);
+
+    assert!(!repository.is_unchanged());
+    assert_ne!(
+        snapshot(&load(dir.path(), false, None)?),
+        snapshot(&repository)
+    );
+    Ok(())
+}
+
+#[test]
+fn shallow_file_change_needs_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), false, None)?;
+
+    let c2 = git(dir.path(), &["rev-parse", "master"]);
+    fs::write(dir.path().join(".git/shallow"), format!("{c2}\n"))?;
+
+    assert!(!repository.is_unchanged());
+    assert_ne!(
+        snapshot(&load(dir.path(), false, None)?),
+        snapshot(&repository)
+    );
+    Ok(())
+}
+
+#[test]
+fn grafts_file_change_needs_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), false, None)?;
+
+    let c2 = git(dir.path(), &["rev-parse", "master"]);
+    fs::write(dir.path().join(".git/info/grafts"), format!("{c2}\n"))?;
+
+    assert!(!repository.is_unchanged());
+    assert_ne!(
+        snapshot(&load(dir.path(), false, None)?),
+        snapshot(&repository)
+    );
+    Ok(())
+}
+
+/// The fixture's stash lists its author through the mailmap, which would show any mailmap change.
+fn build_fixture_without_stash(path: &Path) {
+    build_fixture(path);
+    git(path, &["stash", "drop"]);
+}
+
+const MAILMAP: &str = "Mapped Name <mapped@example.com> Author Name <author@example.com>\n";
+const OTHER_MAILMAP: &str =
+    "Other Mapped Name <other@example.com> Author Name <author@example.com>\n";
+
+fn author_names(repository: &Repository) -> Vec<String> {
+    let mut names: Vec<String> = repository
+        .all_commits()
+        .iter()
+        .map(|c| c.author_name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[test]
+fn mailmap_file_edit_needs_a_reload_when_the_mailmap_is_used() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture_without_stash(dir.path());
+    fs::write(dir.path().join(".mailmap"), MAILMAP)?;
+    let repository = load(dir.path(), true, None)?;
+    assert!(repository.is_unchanged());
+
+    fs::write(dir.path().join(".mailmap"), OTHER_MAILMAP)?;
+
+    assert!(!repository.is_unchanged());
+    let reloaded = load(dir.path(), true, None)?;
+    assert_eq!(author_names(&repository), ["Mapped Name"]);
+    assert_eq!(author_names(&reloaded), ["Other Mapped Name"]);
+    Ok(())
+}
+
+#[test]
+fn mailmap_file_edit_is_ignored_when_the_mailmap_is_not_used() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture_without_stash(dir.path());
+    fs::write(dir.path().join(".mailmap"), MAILMAP)?;
+    let repository = load(dir.path(), false, None)?;
+
+    fs::write(dir.path().join(".mailmap"), OTHER_MAILMAP)?;
+
+    assert!(repository.is_unchanged());
+    assert_eq!(
+        snapshot(&repository),
+        snapshot(&load(dir.path(), false, None)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn mailmap_file_setting_and_its_file_need_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture_without_stash(dir.path());
+    let mailmap_file = dir.path().join("people.mailmap");
+    fs::write(&mailmap_file, MAILMAP)?;
+    let repository = load(dir.path(), true, None)?;
+
+    git(dir.path(), &["config", "mailmap.file", "people.mailmap"]);
+
+    assert!(!repository.is_unchanged());
+    let reloaded = load(dir.path(), true, None)?;
+    assert_eq!(author_names(&reloaded), ["Mapped Name"]);
+    assert!(reloaded.is_unchanged());
+
+    fs::write(&mailmap_file, OTHER_MAILMAP)?;
+
+    assert!(!reloaded.is_unchanged());
+    assert_eq!(
+        author_names(&load(dir.path(), true, None)?),
+        ["Other Mapped Name"]
+    );
+    Ok(())
+}
+
+#[test]
+fn relative_mailmap_file_is_read_from_the_top_when_started_in_a_subdirectory() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture_without_stash(dir.path());
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub)?;
+    let mailmap_file = dir.path().join("people.mailmap");
+    fs::write(&mailmap_file, MAILMAP)?;
+    git(dir.path(), &["config", "mailmap.file", "people.mailmap"]);
+    let repository = load(&sub, true, None)?;
+    assert_eq!(author_names(&repository), ["Mapped Name"]);
+
+    fs::write(&mailmap_file, OTHER_MAILMAP)?;
+
+    assert!(!repository.is_unchanged());
+    assert_eq!(
+        author_names(&load(&sub, true, None)?),
+        ["Other Mapped Name"]
+    );
+    Ok(())
+}
+
+#[test]
+fn mailmap_blob_setting_needs_a_reload() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture_without_stash(dir.path());
+    let mailmap_path = dir.path().join("people.mailmap");
+    fs::write(&mailmap_path, MAILMAP)?;
+    let blob = git(
+        dir.path(),
+        &["hash-object", "-w", mailmap_path.to_str().unwrap()],
+    );
+    fs::remove_file(&mailmap_path)?;
+    let repository = load(dir.path(), true, None)?;
+
+    git(dir.path(), &["config", "mailmap.blob", &blob]);
+
+    assert!(!repository.is_unchanged());
+    assert_eq!(author_names(&repository), ["Author Name"]);
+    assert_eq!(
+        author_names(&load(dir.path(), true, None)?),
+        ["Mapped Name"]
+    );
+    Ok(())
 }
 
 #[test]

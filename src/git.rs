@@ -1,9 +1,11 @@
 use std::{
+    fs,
     hash::Hash,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
+    time::SystemTime,
 };
 
 use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
@@ -193,6 +195,36 @@ pub struct Repository {
     // to preserve order of the original commits from `git log`, we store the commit hashes
     commit_hashes: Vec<CommitHash>,
     ref_filter: Option<AppliedRefFilter>,
+    /// What the load read besides the commits, to tell whether a reload would change anything.
+    state: Option<LoadedState>,
+}
+
+/// Output of the git commands a load runs besides `git log`, plus files that change what it prints.
+/// Two loads with equal states and the same options read the same commits and refs.
+#[derive(Debug, PartialEq, Eq)]
+struct RepositoryState {
+    refs: Vec<u8>,
+    current_branch: Vec<u8>,
+    stashes: Vec<u8>,
+    /// `mailmap.*` settings, read only when the mailmap is used.
+    mailmap_config: Vec<u8>,
+    /// Modification time and size of each watched file, `None` when it does not exist.
+    files: Vec<Option<(SystemTime, u64)>>,
+}
+
+#[derive(Debug)]
+struct LoadedState {
+    state: RepositoryState,
+    mailmap: bool,
+    dirs: GitDirs,
+}
+
+/// Where git keeps the files that change history without changing any ref.
+#[derive(Debug)]
+struct GitDirs {
+    common: PathBuf,
+    /// Top of the work tree, `None` in a bare repository.
+    toplevel: Option<PathBuf>,
 }
 
 impl Repository {
@@ -203,20 +235,23 @@ impl Repository {
         mailmap: bool,
         ref_filter: Option<&RefFilter>,
     ) -> Result<Self> {
-        let (check, outputs) = thread::scope(|s| {
+        let (check, dirs, outputs) = thread::scope(|s| {
             let check = s.spawn(|| {
                 git_command(path)
                     .args(["rev-parse", "--is-inside-work-tree", "--is-bare-repository"])
                     .output()
             });
+            let dirs =
+                s.spawn(|| git_stdout(path, &["rev-parse", "--git-common-dir", "--show-cdup"]));
             let outputs = read_state_outputs(path, mailmap);
-            (join(check), outputs)
+            (join(check), join(dirs), outputs)
         });
         check_git_repository(path, check)?;
-        let outputs = outputs?;
+        let dirs = parse_git_dirs(path, &dirs?);
+        let state = state_from_outputs(path, mailmap, &dirs, outputs?);
 
-        let (mut ref_map, head) = parse_refs(&outputs.refs, &outputs.current_branch);
-        let (stashes, stash_ref_map) = parse_stashes(&outputs.stashes);
+        let (mut ref_map, head) = parse_refs(&state.refs, &state.current_branch);
+        let (stashes, stash_ref_map) = parse_stashes(&state.stashes);
 
         let applied_filter = ref_filter
             .map(|filter| apply_ref_filter(&ref_map, filter))
@@ -260,7 +295,23 @@ impl Repository {
             commit_hashes,
         );
         repository.ref_filter = applied_filter;
+        repository.state = Some(LoadedState {
+            state,
+            mailmap,
+            dirs,
+        });
         Ok(repository)
+    }
+
+    /// Whether loading the repository again with the same options would read the same commits
+    /// and refs: refs, HEAD, stashes, mailmap and shallow or graft files are unchanged.
+    pub fn is_unchanged(&self) -> bool {
+        let Some(loaded) = &self.state else {
+            return false;
+        };
+        read_state_outputs(&self.path, loaded.mailmap).is_ok_and(|outputs| {
+            state_from_outputs(&self.path, loaded.mailmap, &loaded.dirs, outputs) == loaded.state
+        })
     }
 
     pub fn new(
@@ -279,6 +330,7 @@ impl Repository {
             head,
             commit_hashes,
             ref_filter: None,
+            state: None,
         }
     }
 
@@ -591,21 +643,91 @@ struct StateOutputs {
     refs: Vec<u8>,
     current_branch: Vec<u8>,
     stashes: Vec<u8>,
+    mailmap_config: Vec<u8>,
 }
 
-/// Runs the git commands a load reads besides `git log`, at the same time.
+/// Runs the git commands of [`RepositoryState`] at the same time.
 fn read_state_outputs(path: &Path, mailmap: bool) -> io::Result<StateOutputs> {
     let stash_format = format!("--pretty=%gd%x1f{}", load_commits_format(mailmap));
     thread::scope(|s| {
         let refs = s.spawn(|| git_stdout(path, &["show-ref", "--head", "--dereference"]));
         let current_branch = s.spawn(|| git_stdout(path, &["branch", "--show-current"]));
+        let mailmap_config = s.spawn(|| {
+            if mailmap {
+                git_stdout(path, &["config", "--get-regexp", r"^mailmap\."])
+            } else {
+                Ok(Vec::new())
+            }
+        });
         let stashes = git_stdout(path, &["stash", "list", &stash_format, "-z"]);
         Ok(StateOutputs {
             refs: join(refs)?,
             current_branch: join(current_branch)?,
             stashes: stashes?,
+            mailmap_config: join(mailmap_config)?,
         })
     })
+}
+
+fn state_from_outputs(
+    path: &Path,
+    mailmap: bool,
+    dirs: &GitDirs,
+    outputs: StateOutputs,
+) -> RepositoryState {
+    let files = watched_files(path, mailmap, dirs, &outputs.mailmap_config)
+        .iter()
+        .map(|file| {
+            let metadata = fs::metadata(file).ok()?;
+            Some((metadata.modified().ok()?, metadata.len()))
+        })
+        .collect();
+    RepositoryState {
+        refs: outputs.refs,
+        current_branch: outputs.current_branch,
+        stashes: outputs.stashes,
+        mailmap_config: outputs.mailmap_config,
+        files,
+    }
+}
+
+/// `git rev-parse --git-common-dir --show-cdup` output. A bare repository prints no second line.
+fn parse_git_dirs(path: &Path, output: &[u8]) -> GitDirs {
+    let output = String::from_utf8_lossy(output);
+    let mut lines = output.lines();
+    let common = path.join(lines.next().unwrap_or_default());
+    let toplevel = lines.next().map(|cdup| path.join(cdup));
+    GitDirs { common, toplevel }
+}
+
+/// Files that change what `git log` prints while refs, HEAD and stashes stay the same.
+fn watched_files(
+    path: &Path,
+    mailmap: bool,
+    dirs: &GitDirs,
+    mailmap_config: &[u8],
+) -> Vec<PathBuf> {
+    let mut files = vec![dirs.common.join("shallow"), dirs.common.join("info/grafts")];
+    if mailmap {
+        files.extend(
+            dirs.toplevel
+                .as_ref()
+                .map(|toplevel| toplevel.join(".mailmap")),
+        );
+        // A `mailmap.blob` is read from a ref or HEAD, which the refs already cover.
+        let config = String::from_utf8_lossy(mailmap_config);
+        files.extend(
+            config
+                .lines()
+                .filter_map(|line| line.strip_prefix("mailmap.file "))
+                .map(|file| match file.strip_prefix("~/") {
+                    Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
+                    // Git reads a relative path from the top of the work tree.
+                    None => dirs.toplevel.as_deref().unwrap_or(path).join(file),
+                }),
+        );
+    }
+    files
 }
 
 fn parse_iso_date(s: &str) -> ZonedDateTime {
