@@ -317,24 +317,101 @@ fn update_commit_line<'a>(
     min_pos_x
 }
 
-#[derive(Debug, Clone)]
-struct WrappedEdge<'a> {
-    edge: Edge,
-    edge_parent_hash: &'a CommitHash,
+/// Vertical space taken in each column, for picking merge edge columns without scanning rows.
+///
+/// Positions within row `y`: `4y + 1` is the upper half, `4y + 2` the commit, `4y + 3` the lower
+/// half. A connection from a child at row `cy` to a parent at row `py` takes `[4cy + 3, 4py + 1]`
+/// of its line column, which is exactly where the old row scan saw its vertical segments.
+#[derive(Default)]
+struct ColumnOccupancy {
+    columns: Vec<OccupiedColumn>,
 }
 
-impl<'a> WrappedEdge<'a> {
-    fn new(
-        edge_type: EdgeType,
-        pos_x: usize,
-        line_pos_x: usize,
-        edge_parent_hash: &'a CommitHash,
-    ) -> Self {
-        Self {
-            edge: Edge::new(edge_type, pos_x, line_pos_x),
-            edge_parent_hash,
+#[derive(Default)]
+struct OccupiedColumn {
+    commit_rows: Vec<usize>,
+    first_parent_lines: Intervals,
+    merge_lines: Intervals,
+}
+
+#[derive(Default)]
+struct Intervals {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl Intervals {
+    fn count_overlapping(&self, start: usize, end: usize) -> usize {
+        self.starts.partition_point(|&s| s <= end) - self.ends.partition_point(|&e| e < start)
+    }
+
+    fn insert(&mut self, start: usize, end: usize) {
+        let i = self.starts.partition_point(|&s| s <= start);
+        self.starts.insert(i, start);
+        let i = self.ends.partition_point(|&e| e <= end);
+        self.ends.insert(i, end);
+    }
+}
+
+impl OccupiedColumn {
+    /// Whether a connection from `child_y` to `parent_y` would cross a commit or a line of another
+    /// parent. `own_lines` is the number of lines of this parent already in the column.
+    fn occupied(&self, child_y: usize, parent_y: usize, own_lines: usize) -> bool {
+        let i = self.commit_rows.partition_point(|&y| y <= child_y);
+        if self.commit_rows.get(i).is_some_and(|&y| y < parent_y) {
+            return true;
+        }
+        let (start, end) = line_span(child_y, parent_y);
+        self.first_parent_lines.count_overlapping(start, end)
+            + self.merge_lines.count_overlapping(start, end)
+            > own_lines
+    }
+}
+
+impl ColumnOccupancy {
+    fn new(commit_pos_map: &CommitPosMap, commits: &[&Commit]) -> Self {
+        let mut occupancy = Self::default();
+        for (y, commit) in commits.iter().enumerate() {
+            let x = commit_pos_map[&commit.commit_hash].0;
+            occupancy.column_mut(x).commit_rows.push(y);
+        }
+        occupancy
+    }
+
+    fn column_mut(&mut self, x: usize) -> &mut OccupiedColumn {
+        if self.columns.len() <= x {
+            self.columns.resize_with(x + 1, OccupiedColumn::default);
+        }
+        &mut self.columns[x]
+    }
+
+    fn push_first_parent_line(&mut self, x: usize, start: usize, end: usize) {
+        let lines = &mut self.column_mut(x).first_parent_lines;
+        lines.starts.push(start);
+        lines.ends.push(end);
+    }
+
+    fn finish_first_parent_lines(&mut self) {
+        for column in &mut self.columns {
+            column.first_parent_lines.starts.sort_unstable();
+            column.first_parent_lines.ends.sort_unstable();
         }
     }
+
+    fn insert_merge_line(&mut self, x: usize, start: usize, end: usize) {
+        self.column_mut(x).merge_lines.insert(start, end);
+    }
+
+    fn occupied(&self, x: usize, child_y: usize, parent_y: usize, own_lines: &[usize]) -> bool {
+        self.columns.get(x).is_some_and(|column| {
+            let own = own_lines.iter().filter(|&&own_x| own_x == x).count();
+            column.occupied(child_y, parent_y, own)
+        })
+    }
+}
+
+fn line_span(child_y: usize, parent_y: usize) -> (usize, usize) {
+    (4 * child_y + 3, 4 * parent_y + 1)
 }
 
 fn calc_edges(
@@ -343,7 +420,10 @@ fn calc_edges(
     repository: &Repository,
 ) -> (Vec<Vec<Edge>>, usize) {
     let mut max_pos_x = 0;
-    let mut edges: Vec<Vec<WrappedEdge>> = vec![vec![]; commits.len()];
+    let mut edges: Vec<Vec<Edge>> = vec![vec![]; commits.len()];
+    let mut occupancy = ColumnOccupancy::new(commit_pos_map, commits);
+    // Columns of the lines drawn so far for each parent, indexed by the parent's row.
+    let mut parent_line_columns: Vec<Vec<usize>> = vec![vec![]; commits.len()];
 
     // Draw first-parent lines before selecting columns for merge edges.
     for commit in commits {
@@ -359,8 +439,10 @@ fn calc_edges(
                     child_pos,
                     child_pos.0,
                     child_pos.0,
-                    hash,
                 );
+                let (start, end) = line_span(child_pos.1, pos_y);
+                occupancy.push_first_parent_line(child_pos.0, start, end);
+                parent_line_columns[pos_y].push(child_pos.0);
             }
         }
 
@@ -370,12 +452,14 @@ fn calc_edges(
         if !commit.parent_commit_hashes.is_empty()
             && repository.commit(&commit.parent_commit_hashes[0]).is_none()
         {
-            edges[pos_y].push(WrappedEdge::new(EdgeType::Down, pos_x, pos_x, hash));
+            edges[pos_y].push(Edge::new(EdgeType::Down, pos_x, pos_x));
             ((pos_y + 1)..commits.len()).for_each(|y| {
-                edges[y].push(WrappedEdge::new(EdgeType::Vertical, pos_x, pos_x, hash));
+                edges[y].push(Edge::new(EdgeType::Vertical, pos_x, pos_x));
             });
+            occupancy.push_first_parent_line(pos_x, 4 * pos_y + 3, usize::MAX);
         }
     }
+    occupancy.finish_first_parent_lines();
 
     // Check every merge edge for overlaps, including edges whose endpoints share a column.
     for commit in commits {
@@ -389,40 +473,10 @@ fn calc_edges(
                 continue;
             }
 
-            let mut occupied_columns = vec![false; max_pos_x + 2];
-            for commit in &commits[(child_pos_y + 1)..pos_y] {
-                occupied_columns[commit_pos_map[&commit.commit_hash].0] = true;
-            }
-            // At the endpoints, only vertical segments facing the interval overlap.
-            for (y, row_edges) in (child_pos_y..=pos_y).zip(&edges[child_pos_y..=pos_y]) {
-                for edge in row_edges {
-                    let overlaps = match edge.edge.edge_type {
-                        EdgeType::Vertical => true,
-                        EdgeType::Up | EdgeType::LeftBottom | EdgeType::RightBottom => {
-                            y > child_pos_y
-                        }
-                        EdgeType::Down | EdgeType::LeftTop | EdgeType::RightTop => y < pos_y,
-                        _ => false,
-                    };
-                    // Compare pointers: every commit lives once in the commit map, so equal pointers mean the same commit
-                    if overlaps && !std::ptr::eq(edge.edge_parent_hash, hash) {
-                        occupied_columns[usize::from(edge.edge.pos_x)] = true;
-                    }
-                }
-            }
-
-            let line_pos_x = if occupied_columns[pos_x] {
-                // Prefer an existing column, then the shortest connection on either side.
-                (0..occupied_columns.len())
-                    .filter(|&x| !occupied_columns[x])
-                    .min_by_key(|&x| {
-                        (
-                            x > max_pos_x,
-                            x.abs_diff(pos_x) + x.abs_diff(child_pos_x),
-                            x,
-                        )
-                    })
-                    .unwrap()
+            let own_lines = &parent_line_columns[pos_y];
+            let occupied = |x| occupancy.occupied(x, child_pos_y, pos_y, own_lines);
+            let line_pos_x = if occupied(pos_x) {
+                merge_detour_column(pos_x, child_pos_x, max_pos_x, occupied)
             } else {
                 pos_x
             };
@@ -433,8 +487,10 @@ fn calc_edges(
                 (child_pos_x, child_pos_y),
                 line_pos_x,
                 pos_x,
-                hash,
             );
+            let (start, end) = line_span(child_pos_y, pos_y);
+            occupancy.insert_merge_line(line_pos_x, start, end);
+            parent_line_columns[pos_y].push(line_pos_x);
             max_pos_x = max_pos_x.max(line_pos_x);
         }
     }
@@ -442,23 +498,47 @@ fn calc_edges(
     let edges: Vec<Vec<Edge>> = edges
         .into_iter()
         .map(|mut es| {
-            es.sort_by_key(|e| (e.edge.associated_line_pos_x, e.edge.pos_x, e.edge.edge_type));
-            es.dedup_by_key(|e| e.edge);
-            // Allocate each row at its final length instead of keeping the wrapped edges' buffer
-            es.iter().map(|e| e.edge).collect()
+            es.sort_by_key(|e| (e.associated_line_pos_x, e.pos_x, e.edge_type));
+            es.dedup();
+            // Copy each row at its final length so no row keeps spare capacity
+            es.as_slice().to_vec()
         })
         .collect();
 
     (edges, max_pos_x)
 }
 
-fn draw_connection<'a>(
-    edges: &mut [Vec<WrappedEdge<'a>>],
+/// Free column for a merge edge whose parent column is taken: an existing column before a new one,
+/// then the shortest connection, then the leftmost. Column `max_pos_x + 1` is always free.
+fn merge_detour_column(
+    parent_x: usize,
+    child_x: usize,
+    max_pos_x: usize,
+    occupied: impl Fn(usize) -> bool,
+) -> usize {
+    let (lo, hi) = (parent_x.min(child_x), parent_x.max(child_x));
+    if let Some(x) = (lo..=hi).find(|&x| x != parent_x && !occupied(x)) {
+        return x;
+    }
+    for step in 1.. {
+        let left = lo.checked_sub(step);
+        let right = Some(hi + step).filter(|&x| x <= max_pos_x);
+        if left.is_none() && right.is_none() {
+            break;
+        }
+        if let Some(x) = left.into_iter().chain(right).find(|&x| !occupied(x)) {
+            return x;
+        }
+    }
+    max_pos_x + 1
+}
+
+fn draw_connection(
+    edges: &mut [Vec<Edge>],
     (parent_x, parent_y): (usize, usize),
     (child_x, child_y): (usize, usize),
     line_x: usize,
     color_x: usize,
-    parent_hash: &'a CommitHash,
 ) {
     for (y, x, straight, left_corner, right_corner) in [
         (
@@ -477,7 +557,7 @@ fn draw_connection<'a>(
         ),
     ] {
         if line_x == x {
-            edges[y].push(WrappedEdge::new(straight, x, color_x, parent_hash));
+            edges[y].push(Edge::new(straight, x, color_x));
             continue;
         }
         let (side, corner) = if line_x < x {
@@ -485,24 +565,14 @@ fn draw_connection<'a>(
         } else {
             (EdgeType::Right, right_corner)
         };
-        edges[y].push(WrappedEdge::new(side, x, color_x, parent_hash));
+        edges[y].push(Edge::new(side, x, color_x));
         for x in (x.min(line_x) + 1)..x.max(line_x) {
-            edges[y].push(WrappedEdge::new(
-                EdgeType::Horizontal,
-                x,
-                color_x,
-                parent_hash,
-            ));
+            edges[y].push(Edge::new(EdgeType::Horizontal, x, color_x));
         }
-        edges[y].push(WrappedEdge::new(corner, line_x, color_x, parent_hash));
+        edges[y].push(Edge::new(corner, line_x, color_x));
     }
 
     for row_edges in &mut edges[(child_y + 1)..parent_y] {
-        row_edges.push(WrappedEdge::new(
-            EdgeType::Vertical,
-            line_x,
-            color_x,
-            parent_hash,
-        ));
+        row_edges.push(Edge::new(EdgeType::Vertical, line_x, color_x));
     }
 }
