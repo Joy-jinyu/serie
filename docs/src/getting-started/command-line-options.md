@@ -86,3 +86,9 @@ _Possible values:_ `latest`, `head`
 The primary branch to keep on the leftmost column.
 
 When specified, Serie preserves the first-parent commit spine of the specified branch along the leftmost column, displaying other branches in subsequent columns even if they contain newer commits.
+
+## --graph-max-lanes \<N\>
+
+The maximum number of graph lanes shown. When the visible rows need more, the graph is truncated around the selected commit, and lane 0 stays on the leftmost column.
+
+`0` means no limit. This value overrides `ui.list.graph_max_lanes` in the config file.

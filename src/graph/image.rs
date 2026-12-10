@@ -38,6 +38,7 @@ pub enum GraphImageWidthMode {
 #[derive(Debug)]
 pub struct GraphImageManager<'a> {
     prepared_image_map: FxHashMap<CommitHash, PreparedImage>,
+    trunk_image_map: FxHashMap<CommitHash, PreparedImage>,
     image_ids: FxHashSet<u32>,
     pending_uploads: Vec<String>,
 
@@ -50,7 +51,10 @@ pub struct GraphImageManager<'a> {
     image_protocol: ImageProtocol,
     session_nonce: u32,
     window: Option<RowWindow>,
+    pin_trunk: bool,
 }
+
+const TRUNK_WINDOW: RowWindow = RowWindow { lo: 0, lanes: 1 };
 
 impl<'a> GraphImageManager<'a> {
     pub fn new(
@@ -67,6 +71,7 @@ impl<'a> GraphImageManager<'a> {
 
         GraphImageManager {
             prepared_image_map: FxHashMap::default(),
+            trunk_image_map: FxHashMap::default(),
             image_ids: FxHashSet::default(),
             pending_uploads: Vec::default(),
             graph,
@@ -78,11 +83,17 @@ impl<'a> GraphImageManager<'a> {
             image_protocol,
             session_nonce: create_session_nonce(),
             window: None,
+            pin_trunk: false,
         }
     }
 
     pub fn prepared_image(&self, commit_hash: &CommitHash) -> &PreparedImage {
         self.prepared_image_map.get(commit_hash).unwrap()
+    }
+
+    /// Lane 0 of the row, drawn on its own while the trunk is pinned.
+    pub fn trunk_image(&self, commit_hash: &CommitHash) -> &PreparedImage {
+        self.trunk_image_map.get(commit_hash).unwrap()
     }
 
     pub fn graph(&self) -> &'a Graph<'a> {
@@ -98,13 +109,18 @@ impl<'a> GraphImageManager<'a> {
     }
 
     /// Sets the lane window that rows are drawn into. Untruncated Compact rows keep the
-    /// original drawing, so their images stay identical. A change drops the prepared images.
-    pub fn set_window(&mut self, window: RowWindow, truncated: bool) {
+    /// original drawing, so their images stay identical. `pin_trunk` also prepares a separate
+    /// lane 0 image per row. A change drops the prepared images.
+    pub fn set_window(&mut self, window: RowWindow, truncated: bool, pin_trunk: bool) {
         let window =
             (truncated || self.image_width_mode == GraphImageWidthMode::Fixed).then_some(window);
         if self.window != window {
             self.window = window;
             self.prepared_image_map.clear();
+        }
+        if self.pin_trunk != pin_trunk {
+            self.pin_trunk = pin_trunk;
+            self.trunk_image_map.clear();
         }
     }
 
@@ -117,11 +133,25 @@ impl<'a> GraphImageManager<'a> {
     }
 
     pub fn ensure_uploaded(&mut self, commit_hash: &CommitHash) {
-        if self.prepared_image_map.contains_key(commit_hash) {
-            return;
+        if !self.prepared_image_map.contains_key(commit_hash) {
+            let image_id = graph_image_id(self.session_nonce, commit_hash, false);
+            let image = self.prepare_row_image(commit_hash, self.window, image_id);
+            self.prepared_image_map.insert(commit_hash.clone(), image);
         }
-        let image_id = graph_image_id(self.session_nonce, commit_hash);
-        let graph_row_image = match self.window {
+        if self.pin_trunk && !self.trunk_image_map.contains_key(commit_hash) {
+            let image_id = graph_image_id(self.session_nonce, commit_hash, true);
+            let image = self.prepare_row_image(commit_hash, Some(TRUNK_WINDOW), image_id);
+            self.trunk_image_map.insert(commit_hash.clone(), image);
+        }
+    }
+
+    fn prepare_row_image(
+        &mut self,
+        commit_hash: &CommitHash,
+        window: Option<RowWindow>,
+        image_id: u32,
+    ) -> PreparedImage {
+        let graph_row_image = match window {
             Some(window) => build_window_graph_row_image(
                 self.graph,
                 &self.image_params,
@@ -145,8 +175,8 @@ impl<'a> GraphImageManager<'a> {
         if let Some(upload_data) = image.take_upload_data() {
             self.pending_uploads.push(upload_data);
         }
-        self.prepared_image_map.insert(commit_hash.clone(), image);
         self.image_ids.insert(image_id);
+        image
     }
 }
 
@@ -192,10 +222,13 @@ fn create_session_nonce() -> u32 {
     hasher.finish() as u32
 }
 
-fn graph_image_id(session_nonce: u32, commit_hash: &CommitHash) -> u32 {
+fn graph_image_id(session_nonce: u32, commit_hash: &CommitHash, trunk: bool) -> u32 {
     let mut hasher = rustc_hash::FxHasher::default();
     session_nonce.hash(&mut hasher);
     commit_hash.hash(&mut hasher);
+    if trunk {
+        trunk.hash(&mut hasher);
+    }
     hasher.finish() as u32
 }
 

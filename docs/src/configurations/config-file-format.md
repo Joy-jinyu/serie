@@ -333,6 +333,13 @@ The number of graph lanes per width step. The graph column grows right away. It 
 - type: `u16`
 - default: `4`
 
+### `ui.list.graph_max_lanes`
+
+The maximum number of lanes the graph column shows. When the visible rows need more, the graph is truncated around the selected commit like a list that is too narrow, and lane 0 (the primary branch) stays on the left, separated by a `┊` cell, while the rest of the window is scrolled away from it. The `--graph-max-lanes` option overrides it. `0` means no limit.
+
+- type: `u16`
+- default: `0`
+
 ### `ui.list.date_format`
 
 The date format of a author date in the commit list.

@@ -200,6 +200,8 @@ pub struct ListLayout {
     pub columns: Vec<UserListColumnType>,
     pub mins: ColumnMinWidths,
     pub lane_bucket: usize,
+    /// 0 means no limit. A limit also pins lane 0 while the window is scrolled right.
+    pub max_lanes: usize,
 }
 
 impl ListLayout {
@@ -214,6 +216,7 @@ impl ListLayout {
                 subject: list.subject_min_width,
             },
             lane_bucket: usize::from(list.graph_lane_bucket.max(1)),
+            max_lanes: usize::from(list.graph_max_lanes),
         }
     }
 
@@ -253,7 +256,7 @@ pub struct ColumnPlan {
 }
 
 /// Sizes the graph column from the lanes the visible rows need. The budget is what is left after
-/// the reserved widths of the other columns and the pad cell. Below the budget, the lane count
+/// the reserved widths of the other columns and the pad cell, capped at `max_lanes`. Below the budget, the lane count
 /// rounds up to whole buckets, grows at once, and shrinks only by a full bucket.
 pub fn plan_columns(area_width: u16, layout: &ListLayout, sizing: LaneSizing) -> ColumnPlan {
     if !layout.columns.contains(&UserListColumnType::Graph) {
@@ -262,12 +265,16 @@ pub fn plan_columns(area_width: u16, layout: &ListLayout, sizing: LaneSizing) ->
     let cells_per_lane = sizing.cells_per_lane.max(1);
     let budget_cells =
         usize::from(area_width.saturating_sub(layout.min_others_width())).saturating_sub(1);
-    let budget_lanes = budget_cells / cells_per_lane;
+    let cap = |lanes: usize| match layout.max_lanes {
+        0 => lanes,
+        max => lanes.min(max),
+    };
+    let budget_lanes = cap(budget_cells / cells_per_lane);
     let needed = sizing.needed.max(1);
 
     if needed > budget_lanes {
         // At least one lane stays visible, as before; calc_cell_widths then drops other columns.
-        let lanes = (budget_cells.saturating_sub(1) / cells_per_lane).max(1);
+        let lanes = cap(budget_cells.saturating_sub(1) / cells_per_lane).max(1);
         return ColumnPlan {
             lanes,
             truncated: true,
@@ -314,6 +321,7 @@ pub struct CommitListState<'a> {
     list_width: u16,
     graph_plan: ColumnPlan,
     graph_lo: usize,
+    graph_pinned: bool,
     graph_width_changed: bool,
 }
 
@@ -354,6 +362,7 @@ impl<'a> CommitListState<'a> {
             list_width: 0,
             graph_plan: ColumnPlan::default(),
             graph_lo: 0,
+            graph_pinned: false,
             graph_width_changed: false,
         }
     }
@@ -370,8 +379,9 @@ impl<'a> CommitListState<'a> {
         self.sync_graph_window();
     }
 
-    /// Whether the graph column width changed since the last call. Image cells are skipped by
-    /// the buffer diff, so text left under a wider graph shows through until the screen is redrawn.
+    /// Whether the graph column width or the trunk pin changed since the last call. Image cells
+    /// are skipped by the buffer diff, so text left under the images shows through until the
+    /// screen is redrawn.
     pub fn take_graph_width_changed(&mut self) -> bool {
         std::mem::take(&mut self.graph_width_changed)
     }
@@ -393,54 +403,72 @@ impl<'a> CommitListState<'a> {
         if plan.lanes == 0 {
             return;
         }
-        self.graph_lo = if plan.truncated {
-            self.next_graph_lo(needed, plan.lanes)
+        let (lo, pinned) = if plan.truncated {
+            self.next_graph_window(needed, plan.lanes)
         } else {
-            0
+            (0, false)
         };
+        self.graph_width_changed |= pinned != self.graph_pinned;
+        self.graph_lo = lo;
+        self.graph_pinned = pinned;
         self.graph_image_manager.set_window(
             RowWindow {
-                lo: self.graph_lo,
-                lanes: plan.lanes,
+                lo,
+                lanes: plan.lanes - usize::from(pinned),
             },
             plan.truncated,
+            pinned,
         );
     }
 
     /// Keeps the window while the selected row stays inside it, otherwise moves it the minimum
     /// distance. The target is the selected row's whole span, or its commit lane if that is too wide.
-    fn next_graph_lo(&self, needed: usize, lanes: usize) -> usize {
-        let max_lo = needed.saturating_sub(lanes);
-        let lo = self.graph_lo.min(max_lo);
+    /// With a lane limit, a window away from the left pins lane 0 in front of it, and lane 0
+    /// counts as visible; the window then has one lane less.
+    fn next_graph_window(&self, needed: usize, lanes: usize) -> (usize, bool) {
         let graph = self.graph_image_manager.graph();
         let row = self.current_selected_index();
         let Some(span) = row_lane_span(graph, row) else {
-            return lo;
+            return (self.graph_lo.min(needed.saturating_sub(lanes)), false);
         };
-        let target = if span.end - span.start < lanes {
-            span
-        } else {
-            let (commit_lane, _) = graph.commit_pos_map[&graph.commits[row].commit_hash];
-            LaneSpan {
-                start: commit_lane,
-                end: commit_lane,
+        let (commit_lane, _) = graph.commit_pos_map[&graph.commits[row].commit_hash];
+        if self.layout.max_lanes == 0 || lanes < 2 {
+            let target = fit_lane_span(span, lanes, commit_lane);
+            return (scroll_lo(self.graph_lo, target, lanes, 0, needed), false);
+        }
+
+        let window_lanes = lanes - 1;
+        let pinned_target = (span.end > 0)
+            .then(|| {
+                let right_of_trunk = LaneSpan {
+                    start: span.start.max(1),
+                    end: span.end,
+                };
+                fit_lane_span(right_of_trunk, window_lanes, commit_lane)
+            })
+            .filter(|target| target.end > 0);
+        if self.graph_pinned {
+            let lo = self
+                .graph_lo
+                .clamp(1, needed.saturating_sub(window_lanes).max(1));
+            if pinned_target.is_none_or(|t| t.start >= lo && t.end < lo + window_lanes) {
+                return (lo, true);
             }
-        };
-        let lo = if target.start < lo {
-            target.start
-        } else if target.end >= lo + lanes {
-            target.end + 1 - lanes
-        } else {
-            lo
-        };
-        lo.min(max_lo)
+        }
+        match pinned_target {
+            Some(target) if fit_lane_span(span, lanes, commit_lane).end >= lanes => {
+                let from = if self.graph_pinned { self.graph_lo } else { 1 };
+                (scroll_lo(from, target, window_lanes, 1, needed), true)
+            }
+            _ => (0, false),
+        }
     }
 
-    /// Lane window drawn this frame when the graph is truncated.
+    /// Lane window drawn this frame when the graph is truncated. It excludes the pinned lane 0.
     fn graph_window(&self) -> Option<RowWindow> {
         self.graph_plan.truncated.then_some(RowWindow {
             lo: self.graph_lo,
-            lanes: self.graph_plan.lanes,
+            lanes: self.graph_plan.lanes - usize::from(self.graph_pinned),
         })
     }
 
@@ -967,6 +995,11 @@ impl<'a> CommitListState<'a> {
         self.graph_image_manager
             .prepared_image(&commit_info.commit.commit_hash)
     }
+
+    fn trunk_image(&self, commit_info: &'a CommitInfo) -> &PreparedImage {
+        self.graph_image_manager
+            .trunk_image(&commit_info.commit.commit_hash)
+    }
 }
 
 pub struct CommitList<'a> {
@@ -1035,28 +1068,29 @@ impl CommitList<'_> {
             return;
         }
         let window = state.graph_window();
-        // When truncated, the first cell holds the left indicators and the images start after it.
-        let indicator_cells = if window.is_some() { 2 } else { 1 };
-        let image_left = area.left() + indicator_cells - 1;
-        let max_graph_width = area.width.saturating_sub(indicator_cells) as usize;
+        let pinned = window.is_some() && state.graph_pinned;
+        // Untruncated: [images][pad]. Truncated: [mark][images][pad].
+        // Pinned: [lane 0][mark][images][pad], with the mark separating lane 0 from the window.
+        let trunk_width = if pinned {
+            (state.graph_image_manager.cells_per_lane() as u16).min(area.width)
+        } else {
+            0
+        };
+        let mark_x = area.left() + trunk_width;
+        let image_left = if window.is_some() { mark_x + 1 } else { mark_x };
+        let image_width = area.right().saturating_sub(1).saturating_sub(image_left);
+        let tmux_pane_origin = self.ctx.tmux_pane_origin.get();
         self.rendering_commit_info_iter(state)
             .for_each(|(i, commit_info)| {
-                let prepared_image = state.prepared_image(commit_info);
                 let y = area.top() + i as u16;
-                for (x, image_cell) in prepared_image
-                    .cells()
-                    .iter()
-                    .take(max_graph_width)
-                    .enumerate()
-                {
-                    let x = image_left + x as u16;
-                    let cell = &mut buf[(x, y)];
-                    cell.set_symbol(&image_cell.symbol_at(x, y, self.ctx.tmux_pane_origin.get()));
-                    cell.set_style(image_cell.style());
-                    cell.set_diff_option(image_cell.diff_option());
+                if pinned {
+                    let trunk = state.trunk_image(commit_info);
+                    draw_image_cells(buf, trunk, area.left(), trunk_width, y, tmux_pane_origin);
                 }
+                let image = state.prepared_image(commit_info);
+                draw_image_cells(buf, image, image_left, image_width, y, tmux_pane_origin);
                 if let Some(window) = window {
-                    render_window_indicators(buf, area, y, commit_info, state, window);
+                    render_window_indicators(buf, area, mark_x, y, commit_info, state, window);
                 }
             });
     }
@@ -1361,17 +1395,62 @@ fn highlighted_spans(
     hm.into_spans()
 }
 
-/// Puts the truncation marks in the indicator cells on both sides of the images: an arrow
-/// towards the row's commit when it is outside the window, otherwise a dim `┊` when edges are cut.
+/// `x` is the real buffer column, which the iTerm2 tmux passthrough positions the image at.
+fn draw_image_cells(
+    buf: &mut Buffer,
+    image: &PreparedImage,
+    left: u16,
+    width: u16,
+    y: u16,
+    tmux_pane_origin: Option<(u16, u16)>,
+) {
+    for (x, image_cell) in image.cells().iter().take(width as usize).enumerate() {
+        let x = left + x as u16;
+        let cell = &mut buf[(x, y)];
+        cell.set_symbol(&image_cell.symbol_at(x, y, tmux_pane_origin));
+        cell.set_style(image_cell.style());
+        cell.set_diff_option(image_cell.diff_option());
+    }
+}
+
+fn fit_lane_span(span: LaneSpan, lanes: usize, commit_lane: usize) -> LaneSpan {
+    if span.end - span.start < lanes {
+        span
+    } else {
+        LaneSpan {
+            start: commit_lane,
+            end: commit_lane,
+        }
+    }
+}
+
+/// Moves `lo` the minimum distance that brings `target` into `[lo, lo + lanes)`.
+fn scroll_lo(lo: usize, target: LaneSpan, lanes: usize, min_lo: usize, needed: usize) -> usize {
+    let max_lo = needed.saturating_sub(lanes).max(min_lo);
+    let lo = lo.clamp(min_lo, max_lo);
+    let lo = if target.start < lo {
+        target.start
+    } else if target.end >= lo + lanes {
+        target.end + 1 - lanes
+    } else {
+        lo
+    };
+    lo.clamp(min_lo, max_lo)
+}
+
+/// Puts the truncation marks in the cells on both sides of the window: an arrow towards the
+/// row's commit when it is outside the window, otherwise a dim `┊` when edges are cut. While
+/// lane 0 is pinned, the left mark always separates it from the window.
 fn render_window_indicators(
     buf: &mut Buffer,
     area: Rect,
+    mark_x: u16,
     y: u16,
     commit_info: &CommitInfo,
     state: &CommitListState,
     window: RowWindow,
 ) {
-    if area.width < 2 {
+    if mark_x + 1 >= area.right() {
         return;
     }
     let graph = state.graph_image_manager.graph();
@@ -1379,17 +1458,18 @@ fn render_window_indicators(
     let clip = row_clip(&graph.edges[row], window);
     let arrow = Style::default().fg(commit_info.graph_color);
     let dim = Style::default().add_modifier(Modifier::DIM);
-    let left = if lane < window.lo {
+    let pinned = state.graph_pinned;
+    let left = if lane < window.lo && !(pinned && lane == 0) {
         Some(("◀", arrow))
     } else {
-        clip.left.then_some(("┊", dim))
+        (pinned || clip.left).then_some(("┊", dim))
     };
     let right = if lane >= window.lo + window.lanes {
         Some(("▶", arrow))
     } else {
         clip.right.then_some(("┊", dim))
     };
-    for (x, mark) in [(area.left(), left), (area.right() - 1, right)] {
+    for (x, mark) in [(mark_x, left), (area.right() - 1, right)] {
         if let Some((symbol, style)) = mark {
             buf[(x, y)].set_symbol(symbol).set_style(style);
         }
@@ -1885,6 +1965,114 @@ mod tests {
             assert_eq!(buf[(9, 7)].symbol(), " ");
             assert_eq!(buf[(9, 10)].symbol(), " ");
             assert_eq!(buf[(0, 10)].symbol(), "◀");
+        });
+    }
+
+    fn tmux_ctx() -> Rc<AppContext> {
+        Rc::new(AppContext {
+            repository_path: PathBuf::from("."),
+            keybind: KeyBind::new(None),
+            core_config: CoreConfig::default(),
+            ui_config: UiConfig::default(),
+            color_theme: ColorTheme::default(),
+            image_protocol: ImageProtocol::Iterm2 { tmux: true },
+            tmux_pane_origin: Cell::new(Some((0, 0))),
+        })
+    }
+
+    #[test]
+    fn test_max_lanes_pins_trunk_when_scrolled() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = 200;
+            state.layout.max_lanes = 4;
+            state.update_list_width(w);
+            assert_eq!(
+                state.graph_plan,
+                ColumnPlan {
+                    lanes: 4,
+                    truncated: true,
+                    graph_width: 10,
+                }
+            );
+            let mut windows = Vec::new();
+            for row in [0, 9, 0, 2, 5, 8] {
+                select_row(state, row, w);
+                windows.push((state.graph_lo, state.graph_pinned));
+            }
+            // Row 9 pins lane 0 and shows lanes 7..10. Lane 0 stays visible, so selecting row 0
+            // keeps the window. Row 2 fits the plain left view again. Rows 5 and 8 scroll the
+            // pinned window by the minimum distance.
+            assert_eq!(
+                windows,
+                vec![
+                    (0, false),
+                    (7, true),
+                    (7, true),
+                    (0, false),
+                    (3, true),
+                    (6, true)
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn test_pinned_trunk_render_positions_images() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = 200;
+            state.layout.max_lanes = 4;
+            let ctx = tmux_ctx();
+            let render = |state: &mut CommitListState| {
+                state.ensure_visible_graph_uploaded();
+                let area = Rect::new(0, 0, w, 11);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf
+            };
+
+            state.update_list_width(w);
+            state.take_graph_width_changed();
+            select_row(state, 9, w); // Pinned, window 7..10.
+            assert!(state.take_graph_width_changed()); // Pinning needs a redraw.
+            let buf = render(state);
+            for y in 0..11u16 {
+                // Lane 0 at x 0, the mark at x 2, the window from x 3, the pad at x 9.
+                assert!(
+                    buf[(0, y)]
+                        .symbol()
+                        .contains(&format!("\x1b\x1b[{};1H", y + 1)),
+                    "row {y}"
+                );
+                assert!(
+                    buf[(3, y)]
+                        .symbol()
+                        .contains(&format!("\x1b\x1b[{};4H", y + 1)),
+                    "row {y}"
+                );
+                assert_eq!(buf[(10, y)].symbol(), "│", "row {y}");
+            }
+            assert_eq!(buf[(2, 0)].symbol(), "┊"); // Commit on the pinned lane 0.
+            assert_eq!(buf[(2, 1)].symbol(), "◀"); // Commit on lane 1, behind the mark.
+            assert_eq!(buf[(2, 9)].symbol(), "┊");
+            assert_eq!(buf[(9, 9)].symbol(), " ");
+            assert_eq!(buf[(2, 10)].symbol(), "┊");
+
+            select_row(state, 2, w); // Back to the plain left view.
+            let buf = render(state);
+            assert!(buf[(1, 0)].symbol().contains("\x1b\x1b[1;2H"));
+            assert_eq!(buf[(0, 1)].symbol(), " ");
+            assert_eq!(buf[(9, 5)].symbol(), "▶");
+        });
+    }
+
+    #[test]
+    fn test_zero_max_lanes_does_not_limit_or_pin() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.update_list_width(200);
+            assert!(!state.graph_plan.truncated);
+            state.update_list_width(NARROW_LIST_WIDTH);
+            select_row(state, 9, NARROW_LIST_WIDTH);
+            assert_eq!((state.graph_lo, state.graph_pinned), (6, false));
         });
     }
 
@@ -2656,6 +2844,32 @@ mod tests {
         };
         assert_eq!(plan(56, 1, 0), one_lane);
         assert_eq!(plan(0, 1, 0), one_lane);
+
+        let mut capped = ListLayout::from_config(&UiConfig::default().list);
+        capped.max_lanes = 10;
+        let capped_plan = |needed| {
+            plan_columns(
+                214,
+                &capped,
+                LaneSizing {
+                    cells_per_lane: 2,
+                    needed,
+                    current: 0,
+                },
+            )
+        };
+        assert_eq!(capped_plan(5), untruncated(8));
+        assert_eq!(capped_plan(9), untruncated(10)); // The bucket rounds up to 12, capped at 10.
+        assert_eq!(capped_plan(10), untruncated(10));
+        assert_eq!(
+            capped_plan(11),
+            ColumnPlan {
+                lanes: 10,
+                truncated: true,
+                graph_width: 22,
+            }
+        );
+        assert_eq!(plan(214, 11, 0), untruncated(12)); // 0 means no limit.
 
         let mut layout = ListLayout::from_config(&UiConfig::default().list);
         layout

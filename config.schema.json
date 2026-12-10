@@ -314,6 +314,13 @@
               "maximum": 65535,
               "default": 4
             },
+            "graph_max_lanes": {
+              "type": "integer",
+              "description": "The maximum number of graph lanes shown. Beyond it the graph is truncated around the selected commit, with lane 0 kept on the left. 0 means no limit.",
+              "minimum": 0,
+              "maximum": 65535,
+              "default": 0
+            },
             "date_format": {
               "type": "string",
               "description": "The date format for the author date, using Jiff's strftime format specifiers.",

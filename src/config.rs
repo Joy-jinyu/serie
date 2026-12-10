@@ -379,6 +379,9 @@ pub struct UiListConfig {
     #[garde(range(min = 1))]
     #[default = 4]
     pub graph_lane_bucket: u16,
+    #[garde(skip)]
+    #[default = 0]
+    pub graph_max_lanes: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -531,6 +534,7 @@ mod tests {
                     date_min_width: 12,
                     name_min_width: 12,
                     graph_lane_bucket: 4,
+                    graph_max_lanes: 0,
                 },
                 detail: UiDetailConfig {
                     height: 20,
@@ -697,6 +701,7 @@ mod tests {
                     date_min_width: 12,
                     name_min_width: 12,
                     graph_lane_bucket: 4,
+                    graph_max_lanes: 0,
                 },
                 detail: UiDetailConfig {
                     height: 30,
@@ -792,6 +797,7 @@ mod tests {
                     date_min_width: 12,
                     name_min_width: 12,
                     graph_lane_bucket: 4,
+                    graph_max_lanes: 0,
                 },
                 detail: UiDetailConfig {
                     height: 20,

@@ -72,6 +72,10 @@ struct Args {
     /// Primary branch to keep on the leftmost column
     #[arg(short = 'b', long, value_name = "BRANCH")]
     primary_branch: Option<String>,
+
+    /// Maximum number of graph lanes shown, 0 for no limit [default: 0]
+    #[arg(long, value_name = "N")]
+    graph_max_lanes: Option<u16>,
 }
 
 impl Args {
@@ -177,6 +181,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() -> Result<()> {
     let args = Args::parse();
     let (core_config, ui_config, graph_config, color_theme, keybind_patch) = config::load()?;
+    let ui_config = match args.graph_max_lanes {
+        Some(graph_max_lanes) => config::UiConfig {
+            list: config::UiListConfig {
+                graph_max_lanes,
+                ..ui_config.list
+            },
+            ..ui_config
+        },
+        None => ui_config,
+    };
     let keybind = keybind::KeyBind::new(keybind_patch);
 
     let max_count = args.max_count;
