@@ -9,6 +9,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use image::{
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    ImageEncoder,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -39,6 +43,9 @@ pub enum GraphImageWidthMode {
 pub struct GraphImageManager<'a> {
     prepared_image_map: FxHashMap<CommitHash, PreparedImage>,
     trunk_image_map: FxHashMap<CommitHash, PreparedImage>,
+    /// The visible rows drawn as one image, keyed by those rows.
+    column: Option<(Vec<CommitHash>, PreparedImage)>,
+    trunk_column: Option<(Vec<CommitHash>, PreparedImage)>,
     image_ids: FxHashSet<u32>,
     pending_uploads: Vec<String>,
 
@@ -72,6 +79,8 @@ impl<'a> GraphImageManager<'a> {
         GraphImageManager {
             prepared_image_map: FxHashMap::default(),
             trunk_image_map: FxHashMap::default(),
+            column: None,
+            trunk_column: None,
             image_ids: FxHashSet::default(),
             pending_uploads: Vec::default(),
             graph,
@@ -117,11 +126,101 @@ impl<'a> GraphImageManager<'a> {
         if self.window != window {
             self.window = window;
             self.prepared_image_map.clear();
+            self.column = None;
         }
         if self.pin_trunk != pin_trunk {
             self.pin_trunk = pin_trunk;
             self.trunk_image_map.clear();
+            self.trunk_column = None;
         }
+    }
+
+    /// Whether the visible rows are drawn as one image per graph part (`ensure_column`) instead
+    /// of one image per row (`ensure_uploaded`).
+    pub fn draws_tall_images(&self) -> bool {
+        self.image_protocol.draws_tall_images()
+    }
+
+    /// Draws `rows`, top to bottom, as one image for the window and, while lane 0 is pinned, one
+    /// for lane 0. They are kept while the rows and the window stay the same, so moving the
+    /// selection within a screen leaves their cells unchanged.
+    pub fn ensure_column(&mut self, rows: &[CommitHash]) {
+        if self.column.as_ref().is_none_or(|(key, _)| key != rows) {
+            let image = self.prepare_column_image(rows, self.window);
+            self.column = Some((rows.to_vec(), image));
+        }
+        if self.pin_trunk
+            && self
+                .trunk_column
+                .as_ref()
+                .is_none_or(|(key, _)| key != rows)
+        {
+            let image = self.prepare_column_image(rows, Some(TRUNK_WINDOW));
+            self.trunk_column = Some((rows.to_vec(), image));
+        }
+    }
+
+    pub fn column_image(&self) -> Option<&PreparedImage> {
+        self.column.as_ref().map(|(_, image)| image)
+    }
+
+    /// Lane 0 of the visible rows, while it is pinned.
+    pub fn trunk_column_image(&self) -> Option<&PreparedImage> {
+        self.trunk_column
+            .as_ref()
+            .filter(|_| self.pin_trunk)
+            .map(|(_, image)| image)
+    }
+
+    fn prepare_column_image(
+        &mut self,
+        rows: &[CommitHash],
+        window: Option<RowWindow>,
+    ) -> PreparedImage {
+        let lane_px = self.image_params.width as usize;
+        let row_px = self.image_params.height as usize;
+        let mut drawn = Vec::with_capacity(rows.len());
+        for commit_hash in rows {
+            let (commit, cell_count, edges) = match window {
+                Some(window) => {
+                    window_row_drawing(self.graph, self.image_width_mode, commit_hash, window)
+                }
+                None => {
+                    let (pos_x, pos_y) = self.graph.commit_pos_map[commit_hash];
+                    let edges = &self.graph.edges[pos_y];
+                    let cell_count =
+                        single_row_cell_count(self.graph, self.image_width_mode, pos_x, edges);
+                    (Some((pos_x, pos_x)), cell_count, edges.clone())
+                }
+            };
+            let pixels = draw_graph_row_pixels(
+                commit,
+                cell_count,
+                &edges,
+                &self.image_params,
+                &mut self.drawing_pixels,
+                self.graph_style,
+            );
+            drawn.push((cell_count, pixels));
+        }
+
+        // Rows narrower than the widest one stay transparent on the right, like the cells
+        // next to a narrower row image.
+        let cell_count = drawn.iter().map(|(count, _)| *count).max().unwrap_or(1);
+        let width = cell_count * lane_px;
+        let mut canvas = vec![0; width * row_px * rows.len() * 4];
+        for (i, (count, pixels)) in drawn.iter().enumerate() {
+            let row_bytes = count * lane_px * 4;
+            for y in 0..row_px {
+                let start = ((i * row_px + y) * width) * 4;
+                canvas[start..start + row_bytes]
+                    .copy_from_slice(&pixels[y * row_bytes..(y + 1) * row_bytes]);
+            }
+        }
+        let bytes = build_column_image(&canvas, width as u32, (row_px * rows.len()) as u32);
+        let cell_width = cell_count * self.cells_per_lane();
+        self.image_protocol
+            .prepare_tall_image(&bytes, cell_width, rows.len())
     }
 
     pub fn image_ids(&self) -> &FxHashSet<u32> {
@@ -305,13 +404,7 @@ pub fn build_single_graph_row_image(
 ) -> GraphRowImage {
     let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
     let edges = &graph.edges[pos_y];
-
-    let max_pos_x = match image_width_mode {
-        GraphImageWidthMode::Compact => edges.iter().map(|e| e.pos_x).fold(pos_x, usize::max),
-        GraphImageWidthMode::Fixed => graph.max_pos_x,
-    };
-
-    let cell_count = max_pos_x + 1;
+    let cell_count = single_row_cell_count(graph, image_width_mode, pos_x, edges);
 
     calc_graph_row_image(
         pos_x,
@@ -321,6 +414,19 @@ pub fn build_single_graph_row_image(
         drawing_pixels,
         graph_style,
     )
+}
+
+fn single_row_cell_count(
+    graph: &Graph<'_>,
+    image_width_mode: GraphImageWidthMode,
+    pos_x: usize,
+    edges: &[Edge],
+) -> usize {
+    let max_pos_x = match image_width_mode {
+        GraphImageWidthMode::Compact => edges.iter().map(|e| e.pos_x).fold(pos_x, usize::max),
+        GraphImageWidthMode::Fixed => graph.max_pos_x,
+    };
+    max_pos_x + 1
 }
 
 /// Lanes `[lo, lo + lanes)` that a row is drawn into.
@@ -361,6 +467,26 @@ pub fn build_window_graph_row_image(
     commit_hash: &CommitHash,
     window: RowWindow,
 ) -> GraphRowImage {
+    let (commit, cell_count, edges) =
+        window_row_drawing(graph, image_width_mode, commit_hash, window);
+    draw_graph_row(
+        commit,
+        cell_count,
+        &edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    )
+}
+
+/// The commit circle `(cell, color lane)`, the cell count and the shifted edges of a row drawn
+/// inside `window`.
+fn window_row_drawing(
+    graph: &Graph<'_>,
+    image_width_mode: GraphImageWidthMode,
+    commit_hash: &CommitHash,
+    window: RowWindow,
+) -> (Option<(usize, usize)>, usize, Vec<Edge>) {
     let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
     let edges: Vec<Edge> = graph.edges[pos_y]
         .iter()
@@ -379,15 +505,7 @@ pub fn build_window_graph_row_image(
         }
         GraphImageWidthMode::Fixed => window.lanes,
     };
-
-    draw_graph_row(
-        commit,
-        cell_count,
-        &edges,
-        image_params,
-        drawing_pixels,
-        graph_style,
-    )
+    (commit, cell_count, edges)
 }
 
 type Pixels = FxHashSet<(i32, i32)>;
@@ -835,6 +953,31 @@ fn draw_graph_row(
     drawing_pixels: &mut DrawingPixels,
     graph_style: GraphStyle,
 ) -> GraphRowImage {
+    let pixels = draw_graph_row_pixels(
+        commit,
+        cell_count,
+        edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    );
+    let bytes = build_image(
+        &pixels,
+        (image_params.width as usize * cell_count) as u32,
+        image_params.height as u32,
+    );
+    GraphRowImage { bytes, cell_count }
+}
+
+/// RGBA pixels of a row, `cell_count` lanes wide and one row tall.
+fn draw_graph_row_pixels(
+    commit: Option<(usize, usize)>,
+    cell_count: usize,
+    edges: &[Edge],
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+) -> Vec<u8> {
     let image_width = (image_params.width as usize * cell_count) as u32;
     let image_height = image_params.height as u32;
 
@@ -858,10 +1001,7 @@ fn draw_graph_row(
             drawing_pixels,
             graph_style,
         );
-        return GraphRowImage {
-            bytes: build_image(&image, image_width, image_height),
-            cell_count,
-        };
+        return image.into_raw();
     }
 
     let mut img_buf = image::ImageBuffer::new(image_width, image_height);
@@ -894,9 +1034,7 @@ fn draw_graph_row(
         }
     }
 
-    let bytes = build_image(&img_buf, image_width, image_height);
-
-    GraphRowImage { bytes, cell_count }
+    img_buf.into_raw()
 }
 
 fn draw_background(
@@ -1227,6 +1365,21 @@ fn build_image(img_buf: &[u8], image_width: u32, image_height: u32) -> Vec<u8> {
     )
     .unwrap();
     bytes.into_inner()
+}
+
+/// Like `build_image`, with more compression: a column image is encoded once per screen and sent
+/// whole, so the smaller output (about 40% for a screen of rows) is worth a few milliseconds.
+fn build_column_image(img_buf: &[u8], image_width: u32, image_height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    PngEncoder::new_with_quality(&mut bytes, CompressionType::Default, FilterType::Adaptive)
+        .write_image(
+            img_buf,
+            image_width,
+            image_height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    bytes
 }
 
 #[cfg(test)]

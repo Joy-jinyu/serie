@@ -5,7 +5,7 @@ use jiff::tz::TimeZone;
 use laurier::highlight::highlight_matched_text;
 use once_cell::sync::Lazy;
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     crossterm::event::{Event, KeyEvent},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
@@ -504,14 +504,18 @@ impl<'a> CommitListState<'a> {
     }
 
     pub fn ensure_visible_graph_uploaded(&mut self) {
-        self.commits
-            .iter()
-            .skip(self.offset)
-            .take(self.height)
-            .for_each(|commit_info| {
-                self.graph_image_manager
-                    .ensure_uploaded(&commit_info.commit.commit_hash);
-            });
+        let visible = self.commits.iter().skip(self.offset).take(self.height);
+        if self.graph_image_manager.draws_tall_images() {
+            let rows: Vec<CommitHash> = visible.map(|c| c.commit.commit_hash.clone()).collect();
+            if !rows.is_empty() {
+                self.graph_image_manager.ensure_column(&rows);
+            }
+            return;
+        }
+        visible.for_each(|commit_info| {
+            self.graph_image_manager
+                .ensure_uploaded(&commit_info.commit.commit_hash);
+        });
     }
 
     pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
@@ -1075,15 +1079,39 @@ impl CommitList<'_> {
         let image_left = if window.is_some() { mark_x + 1 } else { mark_x };
         let image_width = area.right().saturating_sub(1).saturating_sub(image_left);
         let tmux_pane_origin = self.ctx.tmux_pane_origin.get();
+        let manager = &state.graph_image_manager;
+        if let Some(column) = manager.column_image() {
+            if let Some(trunk) = manager.trunk_column_image().filter(|_| pinned) {
+                draw_tall_image(
+                    buf,
+                    trunk,
+                    area.left(),
+                    trunk_width,
+                    area.top(),
+                    tmux_pane_origin,
+                );
+            }
+            draw_tall_image(
+                buf,
+                column,
+                image_left,
+                image_width,
+                area.top(),
+                tmux_pane_origin,
+            );
+        }
+        let tall = manager.draws_tall_images();
         self.rendering_commit_info_iter(state)
             .for_each(|(i, commit_info)| {
                 let y = area.top() + i as u16;
-                if pinned {
-                    let trunk = state.trunk_image(commit_info);
-                    draw_image_cells(buf, trunk, area.left(), trunk_width, y, tmux_pane_origin);
+                if !tall {
+                    if pinned {
+                        let trunk = state.trunk_image(commit_info);
+                        draw_image_cells(buf, trunk, area.left(), trunk_width, y, tmux_pane_origin);
+                    }
+                    let image = state.prepared_image(commit_info);
+                    draw_image_cells(buf, image, image_left, image_width, y, tmux_pane_origin);
                 }
-                let image = state.prepared_image(commit_info);
-                draw_image_cells(buf, image, image_left, image_width, y, tmux_pane_origin);
                 if let Some(window) = window {
                     render_window_indicators(buf, area, mark_x, y, commit_info, state, window);
                 }
@@ -1391,6 +1419,28 @@ fn highlighted_spans(
 }
 
 /// `x` is the real buffer column, which the iTerm2 tmux passthrough positions the image at.
+/// Draws an image covering several rows from `(left, top)`: its first cell carries the image and
+/// every other covered cell is skipped by the buffer diff.
+fn draw_tall_image(
+    buf: &mut Buffer,
+    image: &PreparedImage,
+    left: u16,
+    width: u16,
+    top: u16,
+    tmux_pane_origin: Option<(u16, u16)>,
+) {
+    draw_image_cells(buf, image, left, width, top, tmux_pane_origin);
+    let height = (image.rows() as u16).min(buf.area.bottom().saturating_sub(top));
+    let cells = (image.cells().len() as u16).min(width);
+    for y in top + 1..top + height {
+        for x in left..left + cells {
+            buf[(x, y)]
+                .set_symbol("")
+                .set_diff_option(CellDiffOption::Skip);
+        }
+    }
+}
+
 fn draw_image_cells(
     buf: &mut Buffer,
     image: &PreparedImage,
@@ -1685,7 +1735,6 @@ mod tests {
     fn test_graph_diff_preserves_neighboring_cells_and_skips_unchanged_images() {
         let subjects = ["first", "second"];
         for image_protocol in [
-            ImageProtocol::Iterm2 { tmux: false },
             ImageProtocol::Kitty,
             ImageProtocol::KittyUnicode { tmux: false },
             ImageProtocol::KittyUnicode { tmux: true },
@@ -1789,6 +1838,121 @@ mod tests {
         f(&mut state)
     }
 
+    #[test]
+    fn test_iterm2_draws_the_visible_rows_as_one_image() {
+        use base64::Engine;
+
+        use crate::graph::{build_window_graph_row_image, DrawingPixels, ImageParams};
+
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = Rc::new(AppContext {
+                repository_path: PathBuf::from("."),
+                keybind: KeyBind::new(None),
+                core_config: CoreConfig::default(),
+                ui_config: UiConfig::default(),
+                color_theme: ColorTheme::default(),
+                image_protocol: ImageProtocol::Iterm2 { tmux: false },
+                tmux_pane_origin: Cell::new(None),
+            });
+            state.update_list_width(w);
+            state.ensure_visible_graph_uploaded();
+            let area = Rect::new(0, 0, w, 11);
+            let mut before = Buffer::empty(area);
+            CommitList::new(ctx.clone()).render(area, &mut before, state);
+            let images = |buf: &Buffer| {
+                buf.content()
+                    .iter()
+                    .filter(|c| c.symbol().contains("1337;File="))
+                    .count()
+            };
+            assert_eq!(images(&before), 1);
+
+            // Its pixels are the row images stacked, each drawn into the same window.
+            let column = before[(1, 0)].symbol();
+            let png = column
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .split('\u{7}')
+                .next()
+                .unwrap();
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(png)
+                .unwrap();
+            let column = image::load_from_memory(&png).unwrap().to_rgba8();
+            let params = ImageParams::new(
+                &GraphColorSet::new(&GraphColorConfig::default()),
+                CellWidthType::Double,
+                false,
+            );
+            let mut pixels = DrawingPixels::new(&params);
+            let graph = state.graph_image_manager.graph();
+            for (row, commit) in graph.commits.iter().enumerate() {
+                let row_image = build_window_graph_row_image(
+                    graph,
+                    &params,
+                    &mut pixels,
+                    GraphStyle::Rounded,
+                    GraphImageWidthMode::Compact,
+                    &commit.commit_hash,
+                    RowWindow { lo: 0, lanes: 4 },
+                );
+                let row_image = image::load_from_memory(&row_image.bytes)
+                    .unwrap()
+                    .to_rgba8();
+                let (width, height) = row_image.dimensions();
+                for (x, y, pixel) in row_image.enumerate_pixels() {
+                    assert_eq!(
+                        column.get_pixel(x, row as u32 * height + y),
+                        pixel,
+                        "row {row} at {x},{y}"
+                    );
+                }
+                for x in width..column.width() {
+                    assert_eq!(column.get_pixel(x, row as u32 * height)[3], 0, "row {row}");
+                }
+            }
+
+            // Moving within the screen sends nothing for the graph; a changed cell next to the
+            // image still is.
+            select_row(state, 7, w);
+            state.ensure_visible_graph_uploaded();
+            let mut after = Buffer::empty(area);
+            CommitList::new(ctx).render(area, &mut after, state);
+            let graph_width = state.graph_area_cell_width();
+            let graph_diff: Vec<_> = before
+                .diff(&after)
+                .into_iter()
+                .filter(|(x, _, _)| *x < graph_width)
+                .collect();
+            assert!(graph_diff.is_empty());
+            after[(9, 4)].set_symbol("x");
+            assert!(before
+                .diff(&after)
+                .iter()
+                .any(|(x, y, _)| (*x, *y) == (9, 4)));
+        });
+    }
+
+    #[test]
+    fn test_iterm2_column_follows_a_window_change_on_the_same_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let ctx = tmux_ctx();
+            let column = |state: &mut CommitListState, w: u16| {
+                state.update_list_width(w);
+                state.ensure_visible_graph_uploaded();
+                let area = Rect::new(0, 0, w, 11);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf[(1, 0)].symbol().to_string()
+            };
+            // Four lanes, then seven when the list is wider; the rows stay the same.
+            assert!(column(state, NARROW_LIST_WIDTH).contains("width=8;height=11;"));
+            assert!(column(state, NARROW_LIST_WIDTH + 6).contains("width=14;height=11;"));
+        });
+    }
+
     fn graph_image_symbols(state: &CommitListState) -> Vec<String> {
         state
             .commits
@@ -1836,7 +2000,7 @@ mod tests {
 
     #[test]
     fn test_untruncated_graph_keeps_row_images() {
-        with_fan_out_state(6, ImageProtocol::Iterm2 { tmux: false }, |state| {
+        with_fan_out_state(6, ImageProtocol::Kitty, |state| {
             state.ensure_visible_graph_uploaded();
             let original = graph_image_symbols(state);
 
@@ -1928,10 +2092,13 @@ mod tests {
 
             state.update_list_width(w);
             let buf = render(state, 11);
-            for y in 0..11u16 {
-                // Images start after the left indicator cell, and tmux is told that position.
-                let cursor = format!("\x1b\x1b[{};2H", y + 1);
-                assert!(buf[(1, y)].symbol().contains(&cursor), "row {y}");
+            // One image for all rows starts after the left indicator cell, and tmux is told
+            // that position. The cells it covers are skipped.
+            assert!(buf[(1, 0)].symbol().contains("\x1b\x1b[1;2H"));
+            assert!(buf[(1, 0)].symbol().contains("height=11;"));
+            for y in 1..11u16 {
+                assert_eq!(buf[(1, y)].symbol(), "", "row {y}");
+                assert_eq!(buf[(1, y)].diff_option, CellDiffOption::Skip, "row {y}");
             }
             assert_eq!(buf[(0, 0)].symbol(), " ");
             assert_eq!(buf[(9, 3)].symbol(), " ");
@@ -2017,20 +2184,17 @@ mod tests {
             select_row(state, 10, w); // Rows 8..11: pinned, window 7..10.
             assert!(state.take_graph_width_changed()); // Pinning needs a redraw.
             let buf = render(state);
+            // Lane 0 at x 0, the mark at x 2, the window from x 3, the pad at x 9: one image
+            // each for lane 0 and the window, three rows tall.
+            assert!(buf[(0, 0)].symbol().contains("\x1b\x1b[1;1H"));
+            assert!(buf[(0, 0)].symbol().contains("width=2;height=3;"));
+            assert!(buf[(3, 0)].symbol().contains("\x1b\x1b[1;4H"));
+            assert!(buf[(3, 0)].symbol().contains("height=3;"));
+            for y in 1..3u16 {
+                assert_eq!(buf[(0, y)].diff_option, CellDiffOption::Skip, "row {y}");
+                assert_eq!(buf[(3, y)].diff_option, CellDiffOption::Skip, "row {y}");
+            }
             for y in 0..3u16 {
-                // Lane 0 at x 0, the mark at x 2, the window from x 3, the pad at x 9.
-                assert!(
-                    buf[(0, y)]
-                        .symbol()
-                        .contains(&format!("\x1b\x1b[{};1H", y + 1)),
-                    "row {y}"
-                );
-                assert!(
-                    buf[(3, y)]
-                        .symbol()
-                        .contains(&format!("\x1b\x1b[{};4H", y + 1)),
-                    "row {y}"
-                );
                 assert_eq!(buf[(2, y)].symbol(), "┊", "row {y}");
                 assert_eq!(buf[(10, y)].symbol(), "│", "row {y}");
             }

@@ -57,6 +57,8 @@ pub struct PreparedImageCell {
     style: Style,
     diff_option: CellDiffOption,
     tmux_passthrough: bool,
+    /// Written after the symbol, outside any tmux passthrough.
+    after: &'static str,
 }
 
 impl PreparedImageCell {
@@ -64,14 +66,12 @@ impl PreparedImageCell {
     /// `tmux_pane_origin` comes from `ImageProtocol::tmux_pane_origin`.
     pub fn symbol_at(&self, x: u16, y: u16, tmux_pane_origin: Option<(u16, u16)>) -> Cow<'_, str> {
         if self.tmux_passthrough {
-            Cow::Owned(iterm2_tmux_passthrough(
-                &self.symbol,
-                x,
-                y,
-                tmux_pane_origin,
-            ))
-        } else {
+            let wrapped = iterm2_tmux_passthrough(&self.symbol, x, y, tmux_pane_origin);
+            Cow::Owned(wrapped + self.after)
+        } else if self.after.is_empty() {
             Cow::Borrowed(&self.symbol)
+        } else {
+            Cow::Owned(format!("{}{}", self.symbol, self.after))
         }
     }
 
@@ -88,11 +88,18 @@ impl PreparedImageCell {
 pub struct PreparedImage {
     cells: Vec<PreparedImageCell>,
     upload_data: Option<String>,
+    rows: usize,
 }
 
 impl PreparedImage {
+    /// The cells of the top row. The first one carries the image; the rest are skipped.
     pub fn cells(&self) -> &[PreparedImageCell] {
         &self.cells
+    }
+
+    /// Terminal rows the image covers. Cells below the top row are skipped too.
+    pub fn rows(&self) -> usize {
+        self.rows
     }
 
     pub fn take_upload_data(&mut self) -> Option<String> {
@@ -114,26 +121,41 @@ impl ImageProtocol {
                 return kitty_unicode_prepare(bytes, cell_width, image_id, *tmux);
             }
         };
-        let mut cells = Vec::with_capacity(cell_width);
-        cells.push(PreparedImageCell {
-            symbol,
-            style: Style::default(),
-            // The escape sequence occupies one buffer cell. Covered cells are skipped below,
-            // so its string width must not make diffing jump past the image or into another row.
-            diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
-            tmux_passthrough,
-        });
-        for _ in 1..cell_width {
-            cells.push(PreparedImageCell {
-                symbol: String::new(),
-                style: Style::default(),
-                diff_option: CellDiffOption::Skip,
-                tmux_passthrough: false,
-            });
-        }
-        PreparedImage {
-            cells,
-            upload_data: None,
+        image_cells(symbol, "", cell_width, 1, tmux_passthrough)
+    }
+
+    /// Whether one image may cover several rows. Then a graph column is drawn as one image,
+    /// which the terminal handles much faster than an image per row.
+    pub fn draws_tall_images(&self) -> bool {
+        matches!(self, ImageProtocol::Iterm2 { .. })
+    }
+
+    /// An image `cell_width` cells wide and `rows` rows tall, for `draws_tall_images`.
+    pub fn prepare_tall_image(
+        &self,
+        bytes: &[u8],
+        cell_width: usize,
+        rows: usize,
+    ) -> PreparedImage {
+        let encoded = iterm2_encode(bytes, cell_width, rows);
+        // The terminal moves the cursor past the image, but the buffer diff expects it one cell
+        // right of the image's first cell. Inside tmux the passthrough leaves the pane cursor on
+        // that cell, so moving one cell right is enough; without tmux it is saved and restored.
+        match self {
+            ImageProtocol::Iterm2 { tmux: true } => image_cells(
+                encoded.replace('\x1b', "\x1b\x1b"),
+                "\x1b[C",
+                cell_width,
+                rows,
+                true,
+            ),
+            _ => image_cells(
+                format!("\x1b7{encoded}"),
+                "\x1b8\x1b[C",
+                cell_width,
+                rows,
+                false,
+            ),
         }
     }
 
@@ -549,6 +571,39 @@ fn to_base64_str(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+fn image_cells(
+    symbol: String,
+    after: &'static str,
+    cell_width: usize,
+    rows: usize,
+    tmux_passthrough: bool,
+) -> PreparedImage {
+    let mut cells = Vec::with_capacity(cell_width);
+    cells.push(PreparedImageCell {
+        symbol,
+        style: Style::default(),
+        // The escape sequence occupies one buffer cell. Covered cells are skipped below,
+        // so its string width must not make diffing jump past the image or into another row.
+        diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
+        tmux_passthrough,
+        after,
+    });
+    for _ in 1..cell_width {
+        cells.push(PreparedImageCell {
+            symbol: String::new(),
+            style: Style::default(),
+            diff_option: CellDiffOption::Skip,
+            tmux_passthrough: false,
+            after: "",
+        });
+    }
+    PreparedImage {
+        cells,
+        upload_data: None,
+        rows,
+    }
+}
+
 // https://iterm2.com/documentation-images.html
 fn iterm2_encode(bytes: &[u8], cell_width: usize, cell_height: usize) -> String {
     format!(
@@ -618,12 +673,14 @@ fn kitty_unicode_prepare(
             style: Style::default().fg(foreground),
             diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
             tmux_passthrough: false,
+            after: "",
         });
     }
 
     PreparedImage {
         cells,
         upload_data: Some(upload_symbol),
+        rows: 1,
     }
 }
 
@@ -745,5 +802,28 @@ mod tests {
             format!("\x1bPtmux;{escaped_seq}\x1b\\")
         );
         assert_eq!(wrapped.cells()[1].symbol_at(4, 4, Some((10, 2))), "");
+    }
+
+    #[test]
+    fn test_tall_image_leaves_the_cursor_one_cell_right_of_its_first_cell() {
+        let bytes = [1, 2, 3];
+        let seq = iterm2_encode(&bytes, 3, 5);
+
+        // Without tmux the terminal would leave the cursor below the image: restore it.
+        let plain = ImageProtocol::Iterm2 { tmux: false }.prepare_tall_image(&bytes, 3, 5);
+        assert_eq!(
+            plain.cells()[0].symbol_at(3, 4, None),
+            format!("\x1b7{seq}\x1b8\x1b[C")
+        );
+        // Inside tmux the passthrough does not move the pane cursor; step past the first cell.
+        let wrapped = ImageProtocol::Iterm2 { tmux: true }.prepare_tall_image(&bytes, 3, 5);
+        let escaped_seq = seq.replace('\x1b', "\x1b\x1b");
+        assert_eq!(
+            wrapped.cells()[0].symbol_at(3, 4, Some((10, 2))),
+            format!("\x1bPtmux;\x1b\x1b[7;14H{escaped_seq}\x1b\\\x1b[C")
+        );
+        assert_eq!(plain.rows(), 5);
+        assert_eq!(plain.cells().len(), 3);
+        assert!(seq.contains(";width=3;height=5;"));
     }
 }
