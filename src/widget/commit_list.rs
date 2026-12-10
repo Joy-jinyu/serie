@@ -141,6 +141,13 @@ impl SearchMatchPosition {
     }
 }
 
+/// Query (case-converted as the matcher uses it) and options of the last search pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LastSearch {
+    query: String,
+    options: SearchOptions,
+}
+
 struct SearchMatcher {
     query: String,
     ignore_case: bool,
@@ -310,6 +317,7 @@ pub struct CommitListState<'a> {
     search_options: SearchOptions,
     search_input: Input,
     search_matches: Vec<SearchMatch>,
+    last_search: Option<LastSearch>,
 
     marked_commit_hash: Option<CommitHash>,
     selected: usize,
@@ -353,6 +361,7 @@ impl<'a> CommitListState<'a> {
             search_options,
             search_input: Input::default(),
             search_matches: vec![SearchMatch::default(); total],
+            last_search: None,
             marked_commit_hash: None,
             selected: 0,
             offset: 0,
@@ -904,9 +913,17 @@ impl<'a> CommitListState<'a> {
             self.search_options.ignore_case,
             self.search_options.fuzzy,
         );
+        // Without fuzzy matching, a query that extends the last one can only match commits that matched it
+        let narrow = !self.search_options.fuzzy
+            && self.last_search.as_ref().is_some_and(|last| {
+                last.options == self.search_options && matcher.query.starts_with(&last.query)
+            });
         let mut match_index = 1;
         for (i, commit_info) in self.commits.iter().enumerate() {
             let m = &mut self.search_matches[i];
+            if narrow && !m.matched() {
+                continue;
+            }
             m.set(
                 commit_info.commit,
                 commit_info.refs.as_slice(),
@@ -918,6 +935,10 @@ impl<'a> CommitListState<'a> {
                 match_index += 1;
             }
         }
+        self.last_search = Some(LastSearch {
+            query: matcher.query,
+            options: self.search_options,
+        });
     }
 
     fn update_search_after_options_change(&mut self) {
@@ -943,6 +964,7 @@ impl<'a> CommitListState<'a> {
     }
 
     fn clear_search_matches(&mut self) {
+        self.last_search = None;
         self.search_matches.iter_mut().for_each(|m| m.clear());
     }
 
@@ -2766,6 +2788,118 @@ mod tests {
                     state.matched_query_string(),
                     Some(("Match 1 of 1 (query: \"o\")".into(), true))
                 );
+            });
+        }
+    }
+
+    type MatchSnapshot = (
+        Option<usize>,
+        Option<Vec<usize>>,
+        Option<Vec<usize>>,
+        Vec<(String, Vec<usize>)>,
+    );
+
+    fn match_snapshot(state: &CommitListState<'_>) -> Vec<MatchSnapshot> {
+        let indices =
+            |p: &Option<SearchMatchPosition>| p.as_ref().map(|p| p.matched_indices.clone());
+        state
+            .search_matches
+            .iter()
+            .map(|m| {
+                let mut refs: Vec<_> = m
+                    .refs
+                    .iter()
+                    .map(|(name, p)| (name.clone(), p.matched_indices.clone()))
+                    .collect();
+                refs.sort();
+                (
+                    m.matched().then_some(m.match_index),
+                    indices(&m.subject),
+                    indices(&m.commit_hash),
+                    refs,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_search_while_typing_matches_searching_the_whole_query() {
+        enum Step {
+            Key(KeyCode),
+            IgnoreCase,
+            Fuzzy,
+            Target,
+            Restart,
+        }
+        use Step::*;
+        let subjects = &[
+            "Fix parser",
+            "fix graph",
+            "feat: FIX it",
+            "fx",
+            "ΑΣΑ",
+            "ας",
+            "other",
+        ];
+        let steps = [
+            Key(KeyCode::Char('f')),
+            Key(KeyCode::Char('i')),
+            Key(KeyCode::Char('x')),
+            IgnoreCase,
+            Key(KeyCode::Char(' ')),
+            Key(KeyCode::Backspace),
+            Key(KeyCode::Left),
+            Key(KeyCode::Char('I')),
+            Key(KeyCode::Backspace),
+            Key(KeyCode::End),
+            Fuzzy,
+            Key(KeyCode::Char('p')),
+            Fuzzy,
+            Target,
+            Key(KeyCode::Char('a')),
+            Target,
+            Key(KeyCode::Char('u')),
+            IgnoreCase,
+        ];
+        let sigma_steps = [
+            IgnoreCase,
+            Key(KeyCode::Char('Α')),
+            Key(KeyCode::Char('Σ')),
+            Key(KeyCode::Char('Α')),
+        ];
+        let restart_steps = [
+            Key(KeyCode::Char('f')),
+            Restart,
+            Key(KeyCode::Char('f')),
+            Key(KeyCode::Char('i')),
+        ];
+        for steps in [&steps[..], &sigma_steps[..], &restart_steps[..]] {
+            with_commit_list_state(subjects, |state| {
+                state.start_search();
+                for step in steps {
+                    match step {
+                        Key(code) => state.handle_search_input(KeyEvent::from(*code)),
+                        IgnoreCase => state.toggle_ignore_case(),
+                        Fuzzy => state.toggle_fuzzy(),
+                        Target => state.toggle_search_target(),
+                        Restart => {
+                            state.cancel_search();
+                            state.start_search();
+                        }
+                    }
+                    let query = state.search_input.value().to_string();
+                    let options = state.search_options();
+                    let expected = with_commit_list_state(subjects, |fresh| {
+                        fresh.restore_search_options(options);
+                        input_search_query(fresh, &query);
+                        match_snapshot(fresh)
+                    });
+                    assert_eq!(
+                        match_snapshot(state),
+                        expected,
+                        "query {query:?} {options:?}"
+                    );
+                }
             });
         }
     }
