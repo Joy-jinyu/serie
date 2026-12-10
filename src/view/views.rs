@@ -59,6 +59,16 @@ impl<'a> View<'a> {
         }
     }
 
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        match self {
+            View::Default | View::Help(_) => false,
+            View::List(view) => view.take_graph_width_changed(),
+            View::Detail(view) => view.take_graph_width_changed(),
+            View::UserCommand(view) => view.take_graph_width_changed(),
+            View::Refs(view) => view.take_graph_width_changed(),
+        }
+    }
+
     pub fn prepare_graph_uploads(&mut self) {
         match self {
             View::Default => {}

@@ -18,9 +18,9 @@ use tui_input::{backend::crossterm::EventHandler, Input, InputRequest};
 use crate::{
     app::AppContext,
     color::ColorTheme,
-    config::UserListColumnType,
+    config::{UiListConfig, UserListColumnType},
     git::{Commit, CommitHash, Head, Ref, RefKey},
-    graph::GraphImageManager,
+    graph::{row_clip, row_lane_span, rows_lane_span, GraphImageManager, LaneSpan, RowWindow},
     protocol::PreparedImage,
     search::{SearchOptions, SearchTarget},
 };
@@ -184,12 +184,117 @@ impl SearchMatcher {
     }
 }
 
+/// Widths reserved for the non-graph columns, including padding, when the graph is sized.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnMinWidths {
+    pub marker: u16,
+    pub hash: u16,
+    pub date: u16,
+    pub name: u16,
+    pub subject: u16,
+}
+
+/// List settings used to size the graph column on every frame.
+#[derive(Debug, Clone)]
+pub struct ListLayout {
+    pub columns: Vec<UserListColumnType>,
+    pub mins: ColumnMinWidths,
+    pub lane_bucket: usize,
+}
+
+impl ListLayout {
+    pub fn from_config(list: &UiListConfig) -> Self {
+        Self {
+            columns: list.columns.clone(),
+            mins: ColumnMinWidths {
+                marker: list.marker_min_width,
+                hash: list.hash_min_width,
+                date: list.date_min_width,
+                name: list.name_min_width,
+                subject: list.subject_min_width,
+            },
+            lane_bucket: usize::from(list.graph_lane_bucket.max(1)),
+        }
+    }
+
+    fn min_others_width(&self) -> u16 {
+        let mins = self.mins;
+        self.columns
+            .iter()
+            .map(|col| match col {
+                UserListColumnType::Graph => 0,
+                UserListColumnType::Marker => mins.marker,
+                UserListColumnType::Hash => mins.hash,
+                UserListColumnType::Date => mins.date,
+                UserListColumnType::Name => mins.name,
+                UserListColumnType::Subject => mins.subject,
+            })
+            .fold(0, u16::saturating_add)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LaneSizing {
+    pub cells_per_lane: usize,
+    /// Lanes the visible rows draw.
+    pub needed: usize,
+    /// Lanes of the previous frame, for hysteresis.
+    pub current: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnPlan {
+    pub lanes: usize,
+    /// The visible rows need more lanes than fit. Only a window of lanes is drawn, with an
+    /// indicator cell on each side.
+    pub truncated: bool,
+    /// Graph column width, including the right pad cell and, when truncated, the left one.
+    pub graph_width: u16,
+}
+
+/// Sizes the graph column from the lanes the visible rows need. The budget is what is left after
+/// the reserved widths of the other columns and the pad cell. Below the budget, the lane count
+/// rounds up to whole buckets, grows at once, and shrinks only by a full bucket.
+pub fn plan_columns(area_width: u16, layout: &ListLayout, sizing: LaneSizing) -> ColumnPlan {
+    if !layout.columns.contains(&UserListColumnType::Graph) {
+        return ColumnPlan::default();
+    }
+    let cells_per_lane = sizing.cells_per_lane.max(1);
+    let budget_cells =
+        usize::from(area_width.saturating_sub(layout.min_others_width())).saturating_sub(1);
+    let budget_lanes = budget_cells / cells_per_lane;
+    let needed = sizing.needed.max(1);
+
+    if needed > budget_lanes {
+        // At least one lane stays visible, as before; calc_cell_widths then drops other columns.
+        let lanes = (budget_cells.saturating_sub(1) / cells_per_lane).max(1);
+        return ColumnPlan {
+            lanes,
+            truncated: true,
+            graph_width: (lanes * cells_per_lane + 2) as u16,
+        };
+    }
+
+    let bucket = layout.lane_bucket.max(1);
+    let quantised = (needed.div_ceil(bucket) * bucket).min(budget_lanes);
+    let lanes = if quantised >= sizing.current || sizing.current - quantised >= bucket {
+        quantised
+    } else {
+        sizing.current.min(budget_lanes)
+    };
+    ColumnPlan {
+        lanes,
+        truncated: false,
+        graph_width: (lanes * cells_per_lane + 1) as u16,
+    }
+}
+
 #[derive(Debug)]
 pub struct CommitListState<'a> {
     commits: Vec<CommitInfo<'a>>,
     commit_hash_set: FxHashSet<&'a CommitHash>,
     graph_image_manager: GraphImageManager<'a>,
-    graph_cell_width: u16,
+    layout: ListLayout,
     head: &'a Head,
 
     ref_commit_indices: FxHashMap<RefKey<'a>, usize>,
@@ -205,13 +310,18 @@ pub struct CommitListState<'a> {
     total: usize,
     height: usize,
     scrolloff: usize,
+
+    list_width: u16,
+    graph_plan: ColumnPlan,
+    graph_lo: usize,
+    graph_width_changed: bool,
 }
 
 impl<'a> CommitListState<'a> {
     pub fn new(
         commits: Vec<CommitInfo<'a>>,
         graph_image_manager: GraphImageManager<'a>,
-        graph_cell_width: u16,
+        layout: ListLayout,
         head: &'a Head,
         search_options: SearchOptions,
         scrolloff: usize,
@@ -228,7 +338,7 @@ impl<'a> CommitListState<'a> {
             commits,
             commit_hash_set,
             graph_image_manager,
-            graph_cell_width,
+            layout,
             head,
             ref_commit_indices,
             search_state: SearchState::Inactive,
@@ -241,11 +351,97 @@ impl<'a> CommitListState<'a> {
             total,
             height: 0,
             scrolloff,
+            list_width: 0,
+            graph_plan: ColumnPlan::default(),
+            graph_lo: 0,
+            graph_width_changed: false,
         }
     }
 
+    /// Graph column width from the last `update_list_width`, including its pad cells.
     pub fn graph_area_cell_width(&self) -> u16 {
-        self.graph_cell_width + 1 // right pad
+        self.graph_plan.graph_width
+    }
+
+    /// Records the list width and recomputes the graph column and its lane window.
+    /// Call it once per frame after `update_height`, before the graph uploads.
+    pub fn update_list_width(&mut self, width: u16) {
+        self.list_width = width;
+        self.sync_graph_window();
+    }
+
+    /// Whether the graph column width changed since the last call. Image cells are skipped by
+    /// the buffer diff, so text left under a wider graph shows through until the screen is redrawn.
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        std::mem::take(&mut self.graph_width_changed)
+    }
+
+    fn sync_graph_window(&mut self) {
+        let graph = self.graph_image_manager.graph();
+        let needed = rows_lane_span(graph, self.offset, self.height).map_or(1, |span| span.end + 1);
+        let plan = plan_columns(
+            self.list_width,
+            &self.layout,
+            LaneSizing {
+                cells_per_lane: self.graph_image_manager.cells_per_lane(),
+                needed,
+                current: self.graph_plan.lanes,
+            },
+        );
+        self.graph_width_changed |= plan.graph_width != self.graph_plan.graph_width;
+        self.graph_plan = plan;
+        if plan.lanes == 0 {
+            return;
+        }
+        self.graph_lo = if plan.truncated {
+            self.next_graph_lo(needed, plan.lanes)
+        } else {
+            0
+        };
+        self.graph_image_manager.set_window(
+            RowWindow {
+                lo: self.graph_lo,
+                lanes: plan.lanes,
+            },
+            plan.truncated,
+        );
+    }
+
+    /// Keeps the window while the selected row stays inside it, otherwise moves it the minimum
+    /// distance. The target is the selected row's whole span, or its commit lane if that is too wide.
+    fn next_graph_lo(&self, needed: usize, lanes: usize) -> usize {
+        let max_lo = needed.saturating_sub(lanes);
+        let lo = self.graph_lo.min(max_lo);
+        let graph = self.graph_image_manager.graph();
+        let row = self.current_selected_index();
+        let Some(span) = row_lane_span(graph, row) else {
+            return lo;
+        };
+        let target = if span.end - span.start < lanes {
+            span
+        } else {
+            let (commit_lane, _) = graph.commit_pos_map[&graph.commits[row].commit_hash];
+            LaneSpan {
+                start: commit_lane,
+                end: commit_lane,
+            }
+        };
+        let lo = if target.start < lo {
+            target.start
+        } else if target.end >= lo + lanes {
+            target.end + 1 - lanes
+        } else {
+            lo
+        };
+        lo.min(max_lo)
+    }
+
+    /// Lane window drawn this frame when the graph is truncated.
+    fn graph_window(&self) -> Option<RowWindow> {
+        self.graph_plan.truncated.then_some(RowWindow {
+            lo: self.graph_lo,
+            lanes: self.graph_plan.lanes,
+        })
     }
 
     pub fn marked_commit_hash(&self) -> Option<&CommitHash> {
@@ -797,6 +993,7 @@ impl<'a> StatefulWidget for CommitList<'a> {
             area.width,
             self.ctx.ui_config.list.subject_min_width,
             state.graph_area_cell_width(),
+            state.graph_plan.truncated.then_some(state.layout.mins),
             self.ctx.ui_config.list.name_width,
             self.ctx.ui_config.list.date_width,
             &self.ctx.ui_config.list.columns,
@@ -837,10 +1034,14 @@ impl CommitList<'_> {
         if area.is_empty() {
             return;
         }
+        let window = state.graph_window();
+        // When truncated, the first cell holds the left indicators and the images start after it.
+        let indicator_cells = if window.is_some() { 2 } else { 1 };
+        let image_left = area.left() + indicator_cells - 1;
+        let max_graph_width = area.width.saturating_sub(indicator_cells) as usize;
         self.rendering_commit_info_iter(state)
             .for_each(|(i, commit_info)| {
                 let prepared_image = state.prepared_image(commit_info);
-                let max_graph_width = area.width.saturating_sub(1) as usize;
                 let y = area.top() + i as u16;
                 for (x, image_cell) in prepared_image
                     .cells()
@@ -848,11 +1049,14 @@ impl CommitList<'_> {
                     .take(max_graph_width)
                     .enumerate()
                 {
-                    let x = area.left() + x as u16;
+                    let x = image_left + x as u16;
                     let cell = &mut buf[(x, y)];
                     cell.set_symbol(&image_cell.symbol_at(x, y, self.ctx.tmux_pane_origin.get()));
                     cell.set_style(image_cell.style());
                     cell.set_diff_option(image_cell.diff_option());
+                }
+                if let Some(window) = window {
+                    render_window_indicators(buf, area, y, commit_info, state, window);
                 }
             });
     }
@@ -1157,10 +1361,48 @@ fn highlighted_spans(
     hm.into_spans()
 }
 
+/// Puts the truncation marks in the indicator cells on both sides of the images: an arrow
+/// towards the row's commit when it is outside the window, otherwise a dim `┊` when edges are cut.
+fn render_window_indicators(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    commit_info: &CommitInfo,
+    state: &CommitListState,
+    window: RowWindow,
+) {
+    if area.width < 2 {
+        return;
+    }
+    let graph = state.graph_image_manager.graph();
+    let (lane, row) = graph.commit_pos_map[&commit_info.commit.commit_hash];
+    let clip = row_clip(&graph.edges[row], window);
+    let arrow = Style::default().fg(commit_info.graph_color);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let left = if lane < window.lo {
+        Some(("◀", arrow))
+    } else {
+        clip.left.then_some(("┊", dim))
+    };
+    let right = if lane >= window.lo + window.lanes {
+        Some(("▶", arrow))
+    } else {
+        clip.right.then_some(("┊", dim))
+    };
+    for (x, mark) in [(area.left(), left), (area.right() - 1, right)] {
+        if let Some((symbol, style)) = mark {
+            buf[(x, y)].set_symbol(symbol).set_style(style);
+        }
+    }
+}
+
+/// `shrink_to` is set while the graph is truncated: name, date and hash then shrink towards
+/// these widths before the drop order (name, date, hash) applies.
 fn calc_cell_widths(
     area_width: u16,
     subject_min_width: u16,
     graph_width: u16,
+    shrink_to: Option<ColumnMinWidths>,
     name_width: u16,
     date_width: u16,
     columns: &[UserListColumnType],
@@ -1192,6 +1434,27 @@ fn calc_cell_widths(
                 date_cell_width = date_width + pad;
             }
             UserListColumnType::Subject => {}
+        }
+    }
+
+    if let Some(mins) = shrink_to {
+        let avail =
+            area_width.saturating_sub(graph_cell_width + marker_cell_width + subject_min_width);
+        let min_name = mins.name.min(name_cell_width);
+        let min_hash = mins.hash.min(hash_cell_width);
+        let min_date = mins.date.min(date_cell_width);
+        let min_total = min_name + min_hash + min_date;
+        if name_cell_width + hash_cell_width + date_cell_width > avail && min_total <= avail {
+            let mut left = avail - min_total;
+            for (cell, min) in [
+                (&mut name_cell_width, min_name),
+                (&mut date_cell_width, min_date),
+                (&mut hash_cell_width, min_hash),
+            ] {
+                let grow = left.min(*cell - min);
+                *cell = min + grow;
+                left -= grow;
+            }
         }
     }
 
@@ -1319,7 +1582,7 @@ mod tests {
         let mut state = CommitListState::new(
             commit_infos,
             graph_image_manager,
-            0,
+            ListLayout::from_config(&UiConfig::default().list),
             repository.head(),
             SearchOptions::default(),
             0,
@@ -1409,6 +1672,233 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// `tips` branches off one root commit, so tip `i` (row `i`) sits on lane `i` and the root
+    /// row merges every lane.
+    fn with_fan_out_state<R>(
+        tips: usize,
+        image_protocol: ImageProtocol,
+        f: impl FnOnce(&mut CommitListState<'_>) -> R,
+    ) -> R {
+        let hash = |i: usize| CommitHash::from(format!("{:040x}", i + 1).as_str());
+        let root = hash(tips);
+        let mut commits: Vec<Commit> = (0..tips)
+            .map(|i| Commit {
+                commit_hash: hash(i),
+                subject: format!("tip {i}"),
+                parent_commit_hashes: vec![root.clone()],
+                ..Commit::default()
+            })
+            .collect();
+        commits.push(Commit {
+            commit_hash: root.clone(),
+            subject: "root".into(),
+            ..Commit::default()
+        });
+        let commit_hashes = commits.iter().map(|c| c.commit_hash.clone()).collect();
+        let mut children_map = FxHashMap::default();
+        children_map.insert(root, (0..tips).map(hash).collect());
+        let commit_map = commits
+            .into_iter()
+            .map(|c| (c.commit_hash.clone(), c))
+            .collect();
+        let repository = Repository::new(
+            PathBuf::new(),
+            commit_map,
+            children_map,
+            FxHashMap::default(),
+            Head::None,
+            commit_hashes,
+        );
+        let graph = calc_graph(&repository, None);
+        let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
+        let graph_image_manager = GraphImageManager::new(
+            &graph,
+            &graph_color_set,
+            CellWidthType::Double,
+            GraphStyle::Rounded,
+            false,
+            GraphImageWidthMode::Compact,
+            image_protocol,
+        );
+        let commit_infos = graph
+            .commits
+            .iter()
+            .map(|commit| CommitInfo::new(commit, Vec::new(), Color::Reset))
+            .collect();
+        let mut state = CommitListState::new(
+            commit_infos,
+            graph_image_manager,
+            ListLayout::from_config(&UiConfig::default().list),
+            repository.head(),
+            SearchOptions::default(),
+            0,
+        );
+        state.reset_height(tips + 1);
+        f(&mut state)
+    }
+
+    fn graph_image_symbols(state: &CommitListState) -> Vec<String> {
+        state
+            .commits
+            .iter()
+            .map(|c| {
+                state
+                    .graph_image_manager
+                    .prepared_image(&c.commit.commit_hash)
+                    .cells()[0]
+                    .symbol_at(0, 0, None)
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    fn select_row(state: &mut CommitListState, row: usize, list_width: u16) {
+        state.select_first();
+        for _ in 0..row {
+            state.select_next();
+        }
+        state.update_list_width(list_width);
+    }
+
+    // Default reserved widths total 54. Width 64 leaves 9 cells, 4 Double lanes, so a window
+    // of 4 lanes plus two indicator cells.
+    const NARROW_LIST_WIDTH: u16 = 64;
+
+    #[test]
+    fn test_fan_out_lanes() {
+        with_fan_out_state(6, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            let graph = state.graph_image_manager.graph();
+            let lanes: Vec<_> = (0..7)
+                .map(|row| row_lane_span(graph, row).map(|span| (span.start, span.end)))
+                .collect();
+            let commit_lanes: Vec<_> = graph
+                .commits
+                .iter()
+                .map(|c| graph.commit_pos_map[&c.commit_hash].0)
+                .collect();
+            assert_eq!(commit_lanes, vec![0, 1, 2, 3, 4, 5, 0]);
+            assert_eq!(lanes[2], Some((0, 2)));
+            assert_eq!(lanes[6], Some((0, 5)));
+        });
+    }
+
+    #[test]
+    fn test_untruncated_graph_keeps_row_images() {
+        with_fan_out_state(6, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.ensure_visible_graph_uploaded();
+            let original = graph_image_symbols(state);
+
+            state.update_list_width(200);
+            assert_eq!(
+                state.graph_plan,
+                ColumnPlan {
+                    lanes: 8,
+                    truncated: false,
+                    graph_width: 17,
+                }
+            );
+            state.ensure_visible_graph_uploaded();
+            assert_eq!(graph_image_symbols(state), original);
+        });
+    }
+
+    #[test]
+    fn test_graph_column_narrows_to_visible_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.reset_height(3); // Rows 0..3 use lanes 0..=2.
+            state.update_list_width(200);
+            assert_eq!(state.graph_plan.lanes, 4);
+            assert_eq!(state.graph_area_cell_width(), 9);
+
+            state.reset_height(11); // The root row uses all 10 lanes.
+            state.update_list_width(200);
+            assert_eq!(state.graph_plan.lanes, 12);
+            assert_eq!(state.graph_area_cell_width(), 25);
+        });
+    }
+
+    #[test]
+    fn test_truncated_window_pans_minimum_distance() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            state.update_list_width(w);
+            assert_eq!(
+                state.graph_plan,
+                ColumnPlan {
+                    lanes: 4,
+                    truncated: true,
+                    graph_width: 10,
+                }
+            );
+            let mut los = Vec::new();
+            for row in [0, 3, 4, 5, 9, 7, 6, 2, 10] {
+                select_row(state, row, w);
+                los.push(state.graph_lo);
+            }
+            // Row 3 spans lanes 0..=3 and fits. Rows 4.. are wider, so their commit lane is kept
+            // in view. Moving back inside the window keeps it; row 2 fits only at 0. The root
+            // row's span is too wide and its commit lane 0 needs lo 0.
+            assert_eq!(los, vec![0, 0, 1, 2, 6, 6, 6, 0, 0]);
+        });
+    }
+
+    #[test]
+    fn test_truncated_render_shifts_images_and_marks_cut_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = Rc::new(AppContext {
+                repository_path: PathBuf::from("."),
+                keybind: KeyBind::new(None),
+                core_config: CoreConfig::default(),
+                ui_config: UiConfig::default(),
+                color_theme: ColorTheme::default(),
+                image_protocol: ImageProtocol::Iterm2 { tmux: true },
+                tmux_pane_origin: Cell::new(Some((0, 0))),
+            });
+            let render = |state: &mut CommitListState| {
+                state.ensure_visible_graph_uploaded();
+                let area = Rect::new(0, 0, w, 11);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf
+            };
+
+            state.update_list_width(w);
+            let buf = render(state);
+            for y in 0..11u16 {
+                // Images start after the left indicator cell, and tmux is told that position.
+                let cursor = format!("\x1b\x1b[{};2H", y + 1);
+                assert!(buf[(1, y)].symbol().contains(&cursor), "row {y}");
+            }
+            assert_eq!(buf[(0, 0)].symbol(), " ");
+            assert_eq!(buf[(9, 3)].symbol(), " ");
+            assert_eq!(buf[(9, 4)].symbol(), "▶"); // Commit on lane 4.
+            assert_eq!(buf[(9, 10)].symbol(), "┊"); // Root row merges lanes 4..
+            assert_eq!(buf[(10, 0)].symbol(), "│"); // Marker column follows.
+
+            select_row(state, 9, w); // lo = 6
+            let buf = render(state);
+            assert_eq!(buf[(0, 0)].symbol(), "◀");
+            assert_eq!(buf[(0, 7)].symbol(), "┊"); // Lanes 0..6 pass by on the left.
+            assert_eq!(buf[(9, 7)].symbol(), " ");
+            assert_eq!(buf[(9, 10)].symbol(), " ");
+            assert_eq!(buf[(0, 10)].symbol(), "◀");
+        });
+    }
+
+    #[test]
+    fn test_graph_width_change_is_reported_once() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.update_list_width(200);
+            assert!(state.take_graph_width_changed());
+            state.update_list_width(200);
+            assert!(!state.take_graph_width_changed());
+            state.update_list_width(NARROW_LIST_WIDTH);
+            assert!(state.take_graph_width_changed());
+            assert!(!state.take_graph_width_changed());
+        });
     }
 
     #[test]
@@ -2124,6 +2614,88 @@ mod tests {
         });
     }
 
+    fn plan(area_width: u16, needed: usize, current: usize) -> ColumnPlan {
+        plan_columns(
+            area_width,
+            &ListLayout::from_config(&UiConfig::default().list),
+            LaneSizing {
+                cells_per_lane: 2,
+                needed,
+                current,
+            },
+        )
+    }
+
+    #[test]
+    fn test_plan_columns() {
+        let untruncated = |lanes: usize| ColumnPlan {
+            lanes,
+            truncated: false,
+            graph_width: (lanes * 2 + 1) as u16,
+        };
+        // 80 - 54 reserved - 1 pad = 25 cells, 12 Double lanes.
+        assert_eq!(plan(80, 5, 0), untruncated(8)); // Rounds up to a bucket.
+        assert_eq!(plan(80, 6, 4), untruncated(8)); // Grows at once.
+        assert_eq!(plan(80, 3, 5), untruncated(5)); // Less than a bucket smaller: kept.
+        assert_eq!(plan(80, 3, 8), untruncated(4)); // A full bucket smaller: shrinks.
+        assert_eq!(plan(80, 11, 0), untruncated(12)); // Capped at the budget.
+        assert_eq!(plan(80, 12, 0), untruncated(12));
+        assert_eq!(
+            plan(80, 13, 0),
+            ColumnPlan {
+                lanes: 12,
+                truncated: true,
+                graph_width: 26,
+            }
+        );
+        // Without room for one lane, one lane is still shown.
+        let one_lane = ColumnPlan {
+            lanes: 1,
+            truncated: true,
+            graph_width: 4,
+        };
+        assert_eq!(plan(56, 1, 0), one_lane);
+        assert_eq!(plan(0, 1, 0), one_lane);
+
+        let mut layout = ListLayout::from_config(&UiConfig::default().list);
+        layout
+            .columns
+            .retain(|col| *col != UserListColumnType::Graph);
+        let sizing = LaneSizing {
+            cells_per_lane: 2,
+            needed: 4,
+            current: 4,
+        };
+        assert_eq!(plan_columns(120, &layout, sizing), ColumnPlan::default());
+    }
+
+    #[test]
+    fn test_calc_cell_widths_shrinks_columns_only_when_truncated() {
+        let columns = UiConfig::default().list.columns;
+        let mins = ListLayout::from_config(&UiConfig::default().list).mins;
+        // Graph 26 + marker 1 + subject 20 leave 33 cells; name 22 + hash 9 + date 12 need 43.
+        let shrunk = calc_cell_widths(80, 20, 26, Some(mins), 20, 10, &columns);
+        let dropped = calc_cell_widths(80, 20, 26, None, 20, 10, &columns);
+        let expected_shrunk = vec![
+            Constraint::Length(26),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(12), // Name at its reserved width
+            Constraint::Length(9),
+            Constraint::Length(12),
+        ];
+        let expected_dropped = vec![
+            Constraint::Length(26),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(0), // Name dropped, as before
+            Constraint::Length(9),
+            Constraint::Length(12),
+        ];
+        assert_eq!(shrunk, expected_shrunk);
+        assert_eq!(dropped, expected_dropped);
+    }
+
     #[test]
     fn test_calc_cell_widths_all_columns() {
         let area_width = 80;
@@ -2144,6 +2716,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2180,6 +2753,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2218,6 +2792,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2257,6 +2832,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2294,6 +2870,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,

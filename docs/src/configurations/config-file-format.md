@@ -319,6 +319,20 @@ The minimum width of a subject in the commit list.
 - type: `u16`
 - default: `20`
 
+### `ui.list.marker_min_width`, `ui.list.hash_min_width`, `ui.list.date_min_width`, `ui.list.name_min_width`
+
+The widths reserved for the marker, hash, date, and name columns, including padding, when the graph column is sized. The graph column is as wide as the lanes of the visible rows need, up to the width left after these reservations and `subject_min_width`. Beyond that the graph is truncated around the selected commit, and the other columns shrink toward these widths. If the list is too narrow for them, columns are dropped in the order name, date, hash.
+
+- type: `u16`
+- default: `1` (marker), `9` (hash), `12` (date), `12` (name)
+
+### `ui.list.graph_lane_bucket`
+
+The number of graph lanes per width step. The graph column grows right away. It shrinks only when a full step of lanes is no longer needed.
+
+- type: `u16`
+- default: `4`
+
 ### `ui.list.date_format`
 
 The date format of a author date in the commit list.

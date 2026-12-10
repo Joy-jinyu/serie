@@ -49,6 +49,7 @@ pub struct GraphImageManager<'a> {
     drawing_pixels: DrawingPixels,
     image_protocol: ImageProtocol,
     session_nonce: u32,
+    window: Option<RowWindow>,
 }
 
 impl<'a> GraphImageManager<'a> {
@@ -76,6 +77,7 @@ impl<'a> GraphImageManager<'a> {
             drawing_pixels,
             image_protocol,
             session_nonce: create_session_nonce(),
+            window: None,
         }
     }
 
@@ -87,11 +89,22 @@ impl<'a> GraphImageManager<'a> {
         self.graph
     }
 
-    pub fn graph_cell_width(&self) -> u16 {
-        let cell_count = (self.graph.max_pos_x + 1) as u16;
+    /// Number of terminal cells one lane occupies.
+    pub fn cells_per_lane(&self) -> usize {
         match self.cell_width_type {
-            CellWidthType::Double => cell_count * 2,
-            CellWidthType::Single => cell_count,
+            CellWidthType::Double => 2,
+            CellWidthType::Single => 1,
+        }
+    }
+
+    /// Sets the lane window that rows are drawn into. Untruncated Compact rows keep the
+    /// original drawing, so their images stay identical. A change drops the prepared images.
+    pub fn set_window(&mut self, window: RowWindow, truncated: bool) {
+        let window =
+            (truncated || self.image_width_mode == GraphImageWidthMode::Fixed).then_some(window);
+        if self.window != window {
+            self.window = window;
+            self.prepared_image_map.clear();
         }
     }
 
@@ -108,14 +121,25 @@ impl<'a> GraphImageManager<'a> {
             return;
         }
         let image_id = graph_image_id(self.session_nonce, commit_hash);
-        let graph_row_image = build_single_graph_row_image(
-            self.graph,
-            &self.image_params,
-            &mut self.drawing_pixels,
-            self.graph_style,
-            self.image_width_mode,
-            commit_hash,
-        );
+        let graph_row_image = match self.window {
+            Some(window) => build_window_graph_row_image(
+                self.graph,
+                &self.image_params,
+                &mut self.drawing_pixels,
+                self.graph_style,
+                self.image_width_mode,
+                commit_hash,
+                window,
+            ),
+            None => build_single_graph_row_image(
+                self.graph,
+                &self.image_params,
+                &mut self.drawing_pixels,
+                self.graph_style,
+                self.image_width_mode,
+                commit_hash,
+            ),
+        };
         let mut image =
             graph_row_image.prepare(self.cell_width_type, self.image_protocol, image_id);
         if let Some(upload_data) = image.take_upload_data() {
@@ -260,6 +284,73 @@ pub fn build_single_graph_row_image(
         pos_x,
         cell_count,
         edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    )
+}
+
+/// Lanes `[lo, lo + lanes)` that a row is drawn into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowWindow {
+    pub lo: usize,
+    pub lanes: usize,
+}
+
+impl RowWindow {
+    pub fn contains(&self, lane: usize) -> bool {
+        lane >= self.lo && lane < self.lo + self.lanes
+    }
+}
+
+/// Which sides of the window a row has edges past.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RowClip {
+    pub left: bool,
+    pub right: bool,
+}
+
+pub fn row_clip(edges: &[Edge], window: RowWindow) -> RowClip {
+    edges.iter().fold(RowClip::default(), |clip, edge| RowClip {
+        left: clip.left || edge.pos_x < window.lo,
+        right: clip.right || edge.pos_x >= window.lo + window.lanes,
+    })
+}
+
+/// Draws a row inside `window` only: edges outside are dropped, the rest shift by `-lo`, and the
+/// commit circle is skipped when the commit is outside. Colors keep the global lane index.
+pub fn build_window_graph_row_image(
+    graph: &Graph<'_>,
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+    image_width_mode: GraphImageWidthMode,
+    commit_hash: &CommitHash,
+    window: RowWindow,
+) -> GraphRowImage {
+    let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
+    let edges: Vec<Edge> = graph.edges[pos_y]
+        .iter()
+        .filter(|e| window.contains(e.pos_x))
+        .map(|e| Edge {
+            pos_x: e.pos_x - window.lo,
+            ..*e
+        })
+        .collect();
+    let commit = window.contains(pos_x).then(|| (pos_x - window.lo, pos_x));
+
+    let cell_count = match image_width_mode {
+        GraphImageWidthMode::Compact => {
+            let commit_cell = commit.map_or(0, |(cell, _)| cell);
+            edges.iter().map(|e| e.pos_x).fold(commit_cell, usize::max) + 1
+        }
+        GraphImageWidthMode::Fixed => window.lanes,
+    };
+
+    draw_graph_row(
+        commit,
+        cell_count,
+        &edges,
         image_params,
         drawing_pixels,
         graph_style,
@@ -692,6 +783,25 @@ pub fn calc_graph_row_image(
     drawing_pixels: &mut DrawingPixels,
     graph_style: GraphStyle,
 ) -> GraphRowImage {
+    draw_graph_row(
+        Some((commit_pos_x, commit_pos_x)),
+        cell_count,
+        edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    )
+}
+
+/// `commit` is `(cell, color lane)`, or `None` when the commit circle is outside the window.
+fn draw_graph_row(
+    commit: Option<(usize, usize)>,
+    cell_count: usize,
+    edges: &[Edge],
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+) -> GraphRowImage {
     let image_width = (image_params.width as usize * cell_count) as u32;
     let image_height = image_params.height as u32;
 
@@ -708,7 +818,7 @@ pub fn calc_graph_row_image(
 
     if image_params.antialias {
         let image = antialias::render(
-            commit_pos_x,
+            commit,
             cell_count,
             edges,
             image_params,
@@ -724,7 +834,15 @@ pub fn calc_graph_row_image(
     let mut img_buf = image::ImageBuffer::new(image_width, image_height);
 
     draw_background(&mut img_buf, image_params);
-    draw_commit_circle(&mut img_buf, commit_pos_x, image_params, drawing_pixels);
+    if let Some((commit_cell, commit_color_lane)) = commit {
+        draw_commit_circle(
+            &mut img_buf,
+            commit_cell,
+            commit_color_lane,
+            image_params,
+            drawing_pixels,
+        );
+    }
 
     for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
         for edge in lane_edges {
@@ -764,11 +882,12 @@ fn draw_background(
 fn draw_commit_circle(
     img_buf: &mut image::ImageBuffer<image::Rgba<u8>, Vec<u8>>,
     circle_pos_x: usize,
+    color_lane: usize,
     image_params: &ImageParams,
     drawing_pixels: &DrawingPixels,
 ) {
     let x_offset = (circle_pos_x * image_params.width as usize) as i32;
-    let color = image_params.edge_color(circle_pos_x);
+    let color = image_params.edge_color(color_lane);
 
     for (x, y) in &drawing_pixels.circle {
         let x = (*x + x_offset) as u32;

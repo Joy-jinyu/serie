@@ -152,8 +152,13 @@ impl<'a> UserCommandView<'a> {
 
     pub fn update_layout(&mut self, area: Rect) {
         let [list_area, _] = self.split_areas(area);
-        self.as_mut_list_state()
-            .update_height(list_area.height as usize);
+        let state = self.as_mut_list_state();
+        state.update_height(list_area.height as usize);
+        state.update_list_width(list_area.width);
+    }
+
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        self.as_mut_list_state().take_graph_width_changed()
     }
 
     pub fn prepare_graph_uploads(&mut self) {

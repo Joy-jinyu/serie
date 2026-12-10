@@ -132,8 +132,9 @@ fn rounded_corner_contains(p: Point, edge_type: EdgeType, params: &ImageParams) 
     (radius - half_width).max(0.0) <= distance && distance <= radius + half_width
 }
 
+/// `commit` is `(cell, color lane)`, or `None` when the commit circle is outside the window.
 pub fn render(
-    commit_pos_x: usize,
+    commit: Option<(usize, usize)>,
     cell_count: usize,
     edges: &[Edge],
     params: &ImageParams,
@@ -151,10 +152,12 @@ pub fn render(
         background,
     );
     let masks = pixels.antialias.as_mut().unwrap();
-    let offset = (commit_pos_x * params.width as usize) as i32;
-    image.paint(&masks.circle, offset, params.edge_color(commit_pos_x));
-    if params.circle_edge_color[3] != 0 {
-        image.paint(&masks.circle_edge, offset, params.circle_edge_color);
+    if let Some((commit_cell, commit_color_lane)) = commit {
+        let offset = (commit_cell * params.width as usize) as i32;
+        image.paint(&masks.circle, offset, params.edge_color(commit_color_lane));
+        if params.circle_edge_color[3] != 0 {
+            image.paint(&masks.circle_edge, offset, params.circle_edge_color);
+        }
     }
     for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
         for edge in lane_edges {

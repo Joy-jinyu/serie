@@ -13,43 +13,66 @@ pub fn decide_cell_width_type(
     decide_cell_width_type_from(graph.max_pos_x, w as usize, h as usize, cell_width_type)
 }
 
+// The graph column is truncated to the lanes that fit, so only one lane plus the pad and marker
+// cells is required. Auto still picks Double only when the whole graph fits in it.
 fn decide_cell_width_type_from(
     max_pos_x: usize,
     term_width: usize,
     term_height: usize,
     cell_width_type: Option<GraphWidthType>,
 ) -> Result<CellWidthType> {
-    let single_image_cell_width = max_pos_x + 1;
-    let double_image_cell_width = single_image_cell_width * 2;
-
-    match cell_width_type {
-        Some(GraphWidthType::Double) => {
-            let required_width = double_image_cell_width + 2;
-            if required_width > term_width {
-                let msg = format!("Terminal too small ({term_width}x{term_height} characters). The current graph needs at least {required_width} columns to display properly.");
-                return Err(msg.into());
-            }
-            Ok(CellWidthType::Double)
-        }
-        Some(GraphWidthType::Single) => {
-            let required_width = single_image_cell_width + 2;
-            if required_width > term_width {
-                let msg = format!("Terminal too small ({term_width}x{term_height} characters). The current graph needs at least {required_width} columns to display properly.");
-                return Err(msg.into());
-            }
-            Ok(CellWidthType::Single)
-        }
+    let required_width = |cells_per_lane: usize, lanes: usize| cells_per_lane * lanes + 2;
+    let decided = match cell_width_type {
+        Some(GraphWidthType::Double) => CellWidthType::Double,
+        Some(GraphWidthType::Single) => CellWidthType::Single,
         Some(GraphWidthType::Auto) | None => {
-            let double_required_width = double_image_cell_width + 2;
-            if double_required_width <= term_width {
-                return Ok(CellWidthType::Double);
+            if required_width(2, max_pos_x + 1) <= term_width {
+                CellWidthType::Double
+            } else {
+                CellWidthType::Single
             }
-            let single_required_width = single_image_cell_width + 2;
-            if single_required_width <= term_width {
-                return Ok(CellWidthType::Single);
-            }
-            let msg = format!("Terminal too small ({term_width}x{term_height} characters). The current graph needs at least {single_required_width} columns to display properly.");
-            Err(msg.into())
         }
+    };
+    let cells_per_lane = match decided {
+        CellWidthType::Double => 2,
+        CellWidthType::Single => 1,
+    };
+    let required_width = required_width(cells_per_lane, 1);
+    if required_width > term_width {
+        let msg = format!("Terminal too small ({term_width}x{term_height} characters). The graph needs at least {required_width} columns to display properly.");
+        return Err(msg.into());
+    }
+    Ok(decided)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decide(
+        max_pos_x: usize,
+        term_width: usize,
+        t: Option<GraphWidthType>,
+    ) -> Option<CellWidthType> {
+        decide_cell_width_type_from(max_pos_x, term_width, 24, t).ok()
+    }
+
+    #[test]
+    fn test_decide_cell_width_type() {
+        // 45 lanes: Double needs 92 columns for the whole graph.
+        assert_eq!(decide(44, 92, None), Some(CellWidthType::Double));
+        assert_eq!(decide(44, 91, None), Some(CellWidthType::Single));
+        assert_eq!(decide(44, 3, None), Some(CellWidthType::Single));
+        assert_eq!(decide(44, 2, None), None);
+        // Explicit widths only need one lane, the rest is truncated.
+        assert_eq!(
+            decide(44, 4, Some(GraphWidthType::Double)),
+            Some(CellWidthType::Double)
+        );
+        assert_eq!(decide(44, 3, Some(GraphWidthType::Double)), None);
+        assert_eq!(
+            decide(44, 3, Some(GraphWidthType::Single)),
+            Some(CellWidthType::Single)
+        );
     }
 }

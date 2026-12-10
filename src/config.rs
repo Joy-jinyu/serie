@@ -364,6 +364,21 @@ pub struct UiListConfig {
     #[garde(range(min = 0))]
     #[default = 20]
     pub name_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 1]
+    pub marker_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 9]
+    pub hash_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 12]
+    pub date_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 12]
+    pub name_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 4]
+    pub graph_lane_bucket: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -511,6 +526,11 @@ mod tests {
                     date_width: 10,
                     date_local: true,
                     name_width: 20,
+                    marker_min_width: 1,
+                    hash_min_width: 9,
+                    date_min_width: 12,
+                    name_min_width: 12,
+                    graph_lane_bucket: 4,
                 },
                 detail: UiDetailConfig {
                     height: 20,
@@ -672,6 +692,11 @@ mod tests {
                     date_width: 20,
                     date_local: false,
                     name_width: 30,
+                    marker_min_width: 1,
+                    hash_min_width: 9,
+                    date_min_width: 12,
+                    name_min_width: 12,
+                    graph_lane_bucket: 4,
                 },
                 detail: UiDetailConfig {
                     height: 30,
@@ -762,6 +787,11 @@ mod tests {
                     date_width: 10,
                     date_local: true,
                     name_width: 20,
+                    marker_min_width: 1,
+                    hash_min_width: 9,
+                    date_min_width: 12,
+                    name_min_width: 12,
+                    graph_lane_bucket: 4,
                 },
                 detail: UiDetailConfig {
                     height: 20,

@@ -197,7 +197,13 @@ impl<'a> ListView<'a> {
     }
 
     pub fn update_layout(&mut self, area: Rect) {
-        self.as_mut_list_state().update_height(area.height as usize);
+        let state = self.as_mut_list_state();
+        state.update_height(area.height as usize);
+        state.update_list_width(area.width);
+    }
+
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        self.as_mut_list_state().take_graph_width_changed()
     }
 
     pub fn prepare_graph_uploads(&mut self) {

@@ -31,7 +31,7 @@ use crate::{
     protocol::ImageProtocol,
     search::SearchOptions,
     view::{RefreshViewContext, View},
-    widget::commit_list::{CommitInfo, CommitListState},
+    widget::commit_list::{CommitInfo, CommitListState, ListLayout},
 };
 
 #[derive(Debug, Default)]
@@ -126,12 +126,11 @@ impl<'a> App<'a> {
                 CommitInfo::new(commit, refs, graph_color)
             })
             .collect();
-        let graph_cell_width = graph_image_manager.graph_cell_width();
         let head = repository.head();
         let mut commit_list_state = CommitListState::new(
             commits,
             graph_image_manager,
-            graph_cell_width,
+            ListLayout::from_config(&ctx.ui_config.list),
             head,
             SearchOptions {
                 target: ctx.core_config.search.target,
@@ -348,6 +347,9 @@ impl App<'_> {
         let [view_area, _] = split_app_areas(area);
         self.update_state(view_area);
         self.view.update_layout(view_area);
+        if self.view.take_graph_width_changed() {
+            self.app_status.pending_clear = PendingClear::Screen;
+        }
         self.view.prepare_graph_uploads();
         Ok(())
     }

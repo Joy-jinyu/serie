@@ -65,6 +65,41 @@ pub fn calc_graph<'a>(repository: &'a Repository, primary_branch: Option<&str>) 
     }
 }
 
+/// Inclusive range of lanes (`pos_x`) drawn on a row: its commit and every edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Lane span of one row, or `None` when the row does not exist.
+pub fn row_lane_span(graph: &Graph, row: usize) -> Option<LaneSpan> {
+    let commit = graph.commits.get(row)?;
+    let (commit_x, pos_y) = *graph.commit_pos_map.get(&commit.commit_hash)?;
+    let span = graph.edges[pos_y].iter().fold(
+        LaneSpan {
+            start: commit_x,
+            end: commit_x,
+        },
+        |span, edge| LaneSpan {
+            start: span.start.min(edge.pos_x),
+            end: span.end.max(edge.pos_x),
+        },
+    );
+    Some(span)
+}
+
+/// Combined lane span of the rows `offset..offset + height`.
+pub fn rows_lane_span(graph: &Graph, offset: usize, height: usize) -> Option<LaneSpan> {
+    let end_row = offset.saturating_add(height).min(graph.commits.len());
+    (offset..end_row)
+        .filter_map(|row| row_lane_span(graph, row))
+        .reduce(|a, b| LaneSpan {
+            start: a.start.min(b.start),
+            end: a.end.max(b.end),
+        })
+}
+
 fn find_primary_branch_tip<'a>(
     repository: &'a Repository,
     primary_branch: &str,
