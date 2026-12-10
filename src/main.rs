@@ -21,6 +21,10 @@ mod mailmap_tests;
 mod ref_filter_tests;
 
 #[cfg(test)]
+#[path = "tests/git_load.rs"]
+mod git_load_tests;
+
+#[cfg(test)]
 mod test_support;
 
 use std::{cell::Cell, path::PathBuf, rc::Rc};

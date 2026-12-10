@@ -1,8 +1,9 @@
 use std::{
     hash::Hash,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
 };
 
 use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
@@ -39,6 +40,7 @@ pub struct Commit {
     pub committer_email: String,
     pub committer_date: ZonedDateTime,
     pub subject: String,
+    /// Empty in the loaded commits. [`Repository::commit_detail`] reads it.
     pub body: String,
     pub parent_commit_hashes: Vec<CommitHash>,
 }
@@ -323,13 +325,19 @@ impl Repository {
         &self.head
     }
 
+    /// The commit with its body, and its changed files.
     pub fn commit_detail(&self, commit_hash: &CommitHash) -> (Commit, Vec<FileChange>) {
-        let commit = self.commit(commit_hash).unwrap().clone();
-        let changes = if commit.parent_commit_hashes.is_empty() {
-            get_initial_commit_additions(&self.path, commit_hash)
-        } else {
-            get_diff_summary(&self.path, commit_hash)
-        };
+        let mut commit = self.commit(commit_hash).unwrap().clone();
+        let (body, changes) = thread::scope(|s| {
+            let body = s.spawn(|| load_commit_body(&self.path, commit_hash));
+            let changes = if commit.parent_commit_hashes.is_empty() {
+                get_initial_commit_additions(&self.path, commit_hash)
+            } else {
+                get_diff_summary(&self.path, commit_hash)
+            };
+            (join(body), changes)
+        });
+        commit.body = body;
         (commit, changes)
     }
 }
@@ -492,24 +500,11 @@ fn load_all_commits(
         let s = String::from_utf8_lossy(&bytes);
 
         let parts: Vec<&str> = s.split('\x1f').collect();
-        if parts.len() != 10 {
+        if parts.len() != COMMIT_FIELDS {
             panic!("unexpected number of parts: {} [{}]", parts.len(), s);
         }
 
-        let commit = Commit {
-            commit_hash: parts[0].into(),
-            author_name: parts[1].into(),
-            author_email: parts[2].into(),
-            author_date: parse_iso_date(parts[3]),
-            committer_name: parts[4].into(),
-            committer_email: parts[5].into(),
-            committer_date: parse_iso_date(parts[6]),
-            subject: parts[7].into(),
-            body: parts[8].into(),
-            parent_commit_hashes: parse_parent_commit_hashes(parts[9]),
-        };
-
-        commits.push(commit);
+        commits.push(parse_commit(&parts));
     }
 
     process.wait().unwrap();
@@ -541,24 +536,11 @@ fn load_all_stashes(path: &Path, mailmap: bool) -> Vec<Commit> {
         let s = String::from_utf8_lossy(&bytes);
 
         let parts: Vec<&str> = s.split('\x1f').collect();
-        if parts.len() != 10 {
+        if parts.len() != COMMIT_FIELDS {
             panic!("unexpected number of parts: {} [{}]", parts.len(), s);
         }
 
-        let commit = Commit {
-            commit_hash: parts[0].into(),
-            author_name: parts[1].into(),
-            author_email: parts[2].into(),
-            author_date: parse_iso_date(parts[3]),
-            committer_name: parts[4].into(),
-            committer_email: parts[5].into(),
-            committer_date: parse_iso_date(parts[6]),
-            subject: parts[7].into(),
-            body: parts[8].into(),
-            parent_commit_hashes: parse_parent_commit_hashes(parts[9]),
-        };
-
-        commits.push(commit);
+        commits.push(parse_commit(&parts));
     }
 
     cmd.wait().unwrap();
@@ -566,20 +548,74 @@ fn load_all_stashes(path: &Path, mailmap: bool) -> Vec<Commit> {
     commits
 }
 
+/// Number of fields in [`load_commits_format`].
+const COMMIT_FIELDS: usize = 9;
+
+/// The body is left out: it is a large part of the output and only the commit detail shows it.
 fn load_commits_format(mailmap: bool) -> String {
     // The uppercase name/email placeholders (`%aN`, `%aE`, `%cN`, `%cE`) resolve
     // identities through the repository's .mailmap, while the lowercase variants
     // use the raw values recorded in each commit.
     let format = if mailmap {
-        [
-            "%H", "%aN", "%aE", "%ad", "%cN", "%cE", "%cd", "%s", "%b", "%P",
-        ]
+        ["%H", "%aN", "%aE", "%ad", "%cN", "%cE", "%cd", "%s", "%P"]
     } else {
-        [
-            "%H", "%an", "%ae", "%ad", "%cn", "%ce", "%cd", "%s", "%b", "%P",
-        ]
+        ["%H", "%an", "%ae", "%ad", "%cn", "%ce", "%cd", "%s", "%P"]
     };
     format.join("%x1f") // use Unit Separator as a delimiter
+}
+
+fn parse_commit(parts: &[&str]) -> Commit {
+    Commit {
+        commit_hash: parts[0].into(),
+        author_name: parts[1].into(),
+        author_email: parts[2].into(),
+        author_date: parse_iso_date(parts[3]),
+        committer_name: parts[4].into(),
+        committer_email: parts[5].into(),
+        committer_date: parse_iso_date(parts[6]),
+        subject: parts[7].into(),
+        body: String::new(),
+        parent_commit_hashes: parse_parent_commit_hashes(parts[8]),
+    }
+}
+
+fn load_commit_body(path: &Path, commit_hash: &CommitHash) -> String {
+    let output = git_stdout(
+        path,
+        &[
+            "log",
+            "-1",
+            "--no-walk",
+            "-z",
+            "--format=%b",
+            commit_hash.as_str(),
+            "--",
+        ],
+    )
+    .unwrap();
+    let body = output.strip_suffix(b"\0").unwrap_or(&output);
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn git_command(path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(path);
+    cmd
+}
+
+/// Standard output of a git command; its exit status and standard error are ignored.
+fn git_stdout(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    git_command(path)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| output.stdout)
+}
+
+fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn parse_iso_date(s: &str) -> ZonedDateTime {
