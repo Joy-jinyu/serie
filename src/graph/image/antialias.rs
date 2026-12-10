@@ -164,8 +164,8 @@ pub fn render(
             if style != GraphStyle::Rounded && !edge.edge_type.is_vertically_related() {
                 continue;
             }
-            let offset = (edge.pos_x * params.width as usize) as i32;
-            let color = params.edge_color(edge.associated_line_pos_x);
+            let offset = (usize::from(edge.pos_x) * params.width as usize) as i32;
+            let color = params.edge_color(usize::from(edge.associated_line_pos_x));
             match edge.edge_type {
                 EdgeType::RightTop => image.paint(&masks.corners[0], offset, color),
                 EdgeType::LeftTop => image.paint(&masks.corners[1], offset, color),
@@ -188,12 +188,13 @@ pub fn render(
         }
         if style != GraphStyle::Rounded {
             for (side, corner) in edge_connections(lane_edges) {
-                let offset = (side.pos_x.min(corner.pos_x) * params.width as usize) as i32;
+                let offset = (usize::from(side.pos_x).min(usize::from(corner.pos_x))
+                    * params.width as usize) as i32;
                 let coverage = masks.connection_coverage(side, corner, params, style);
                 image.paint(
                     coverage,
                     offset,
-                    params.edge_color(corner.associated_line_pos_x),
+                    params.edge_color(usize::from(corner.associated_line_pos_x)),
                 );
             }
         }

@@ -423,7 +423,10 @@ fn single_row_cell_count(
     edges: &[Edge],
 ) -> usize {
     let max_pos_x = match image_width_mode {
-        GraphImageWidthMode::Compact => edges.iter().map(|e| e.pos_x).fold(pos_x, usize::max),
+        GraphImageWidthMode::Compact => edges
+            .iter()
+            .map(|e| usize::from(e.pos_x))
+            .fold(pos_x, usize::max),
         GraphImageWidthMode::Fixed => graph.max_pos_x,
     };
     max_pos_x + 1
@@ -451,8 +454,8 @@ pub struct RowClip {
 
 pub fn row_clip(edges: &[Edge], window: RowWindow) -> RowClip {
     edges.iter().fold(RowClip::default(), |clip, edge| RowClip {
-        left: clip.left || edge.pos_x < window.lo,
-        right: clip.right || edge.pos_x >= window.lo + window.lanes,
+        left: clip.left || usize::from(edge.pos_x) < window.lo,
+        right: clip.right || usize::from(edge.pos_x) >= window.lo + window.lanes,
     })
 }
 
@@ -490,10 +493,13 @@ fn window_row_drawing(
     let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
     let edges: Vec<Edge> = graph.edges[pos_y]
         .iter()
-        .filter(|e| window.contains(e.pos_x))
-        .map(|e| Edge {
-            pos_x: e.pos_x - window.lo,
-            ..*e
+        .filter(|e| window.contains(usize::from(e.pos_x)))
+        .map(|e| {
+            Edge::new(
+                e.edge_type,
+                usize::from(e.pos_x) - window.lo,
+                usize::from(e.associated_line_pos_x),
+            )
         })
         .collect();
     let commit = window.contains(pos_x).then(|| (pos_x - window.lo, pos_x));
@@ -501,7 +507,11 @@ fn window_row_drawing(
     let cell_count = match image_width_mode {
         GraphImageWidthMode::Compact => {
             let commit_cell = commit.map_or(0, |(cell, _)| cell);
-            edges.iter().map(|e| e.pos_x).fold(commit_cell, usize::max) + 1
+            edges
+                .iter()
+                .map(|e| usize::from(e.pos_x))
+                .fold(commit_cell, usize::max)
+                + 1
         }
         GraphImageWidthMode::Fixed => window.lanes,
     };
@@ -521,7 +531,7 @@ impl ConnectionKey {
     fn new(side: &Edge, corner: &Edge) -> Self {
         Self {
             corner_type: corner.edge_type,
-            distance: side.pos_x.abs_diff(corner.pos_x),
+            distance: usize::from(side.pos_x).abs_diff(usize::from(corner.pos_x)),
         }
     }
 
@@ -1101,8 +1111,8 @@ fn draw_edge(
         EdgeType::LeftBottom => &drawing_pixels.left_bottom_edge,
     };
 
-    let x_offset = (edge.pos_x * image_params.width as usize) as i32;
-    let color = image_params.edge_color(edge.associated_line_pos_x);
+    let x_offset = (usize::from(edge.pos_x) * image_params.width as usize) as i32;
+    let color = image_params.edge_color(usize::from(edge.associated_line_pos_x));
 
     for (x, y) in pixels {
         let x = (*x + x_offset) as u32;
@@ -1135,8 +1145,9 @@ fn draw_connected_edges(
     graph_style: GraphStyle,
 ) {
     for (side, corner) in edge_connections(edges) {
-        let color = image_params.edge_color(side.associated_line_pos_x);
-        let x_offset = (side.pos_x.min(corner.pos_x) * image_params.width as usize) as i32;
+        let color = image_params.edge_color(usize::from(side.associated_line_pos_x));
+        let x_offset = (usize::from(side.pos_x).min(usize::from(corner.pos_x))
+            * image_params.width as usize) as i32;
         let pixels = match graph_style {
             GraphStyle::Angular => {
                 drawing_pixels.diagonal_connection_pixels(side, corner, image_params)
@@ -1205,11 +1216,13 @@ fn diagonal_connection(
         EdgeType::RightBottom | EdgeType::LeftBottom
     );
     let start = Point::new(
-        (side.pos_x * image_params.width as usize) as f64 + f64::from(image_params.width) / 2.0,
+        (usize::from(side.pos_x) * image_params.width as usize) as f64
+            + f64::from(image_params.width) / 2.0,
         f64::from(image_params.height) / 2.0,
     );
     let end = Point::new(
-        (corner.pos_x * image_params.width as usize) as f64 + f64::from(image_params.width) / 2.0,
+        (usize::from(corner.pos_x) * image_params.width as usize) as f64
+            + f64::from(image_params.width) / 2.0,
         if turns_up {
             y_offset
         } else {
@@ -1251,11 +1264,11 @@ fn curved_connection_points(side: &Edge, corner: &Edge, image_params: &ImagePara
     // Align stroke centers with the existing straight-edge pixel masks.
     let pixel_offset = f64::from(image_params.line_width % 2) / 2.0;
     let center_y = f64::from(image_params.height / 2) + pixel_offset;
-    let start_x = (side.pos_x * image_params.width as usize) as f64
+    let start_x = (usize::from(side.pos_x) * image_params.width as usize) as f64
         + f64::from(image_params.width / 2)
         + 0.5
         + direction * (f64::from(image_params.circle_outer_radius) + 1.0);
-    let end_x = (corner.pos_x * image_params.width as usize) as f64
+    let end_x = (usize::from(corner.pos_x) * image_params.width as usize) as f64
         + f64::from(image_params.width / 2)
         + pixel_offset;
     let end_y = match corner.edge_type {
@@ -1646,8 +1659,8 @@ mod tests {
             let higher_image = image::load_from_memory(&render(&higher, &mut pixels).bytes)
                 .unwrap()
                 .to_rgba8();
-            let lower_color = params.edge_color(lower[0].associated_line_pos_x);
-            let higher_color = params.edge_color(higher[0].associated_line_pos_x);
+            let lower_color = params.edge_color(usize::from(lower[0].associated_line_pos_x));
+            let higher_color = params.edge_color(usize::from(higher[0].associated_line_pos_x));
             let mut edges = lower;
             edges.extend(higher);
             let combined = render(&edges, &mut pixels);
@@ -1779,8 +1792,8 @@ mod tests {
             }
             // Circle-side endpoints stay at the existing left/right positions.
             for edge in edges.iter().filter(|e| matches!(e.edge_type, Left | Right)) {
-                let center_x =
-                    (edge.pos_x * params.width as usize) as u32 + u32::from(params.width / 2);
+                let center_x = (usize::from(edge.pos_x) * params.width as usize) as u32
+                    + u32::from(params.width / 2);
                 let offset = u32::from(params.circle_outer_radius) + 1;
                 let x = if edge.edge_type == Right {
                     center_x + offset
