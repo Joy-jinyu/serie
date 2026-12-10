@@ -2,7 +2,7 @@ use std::{
     hash::Hash,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     thread,
 };
 
@@ -203,9 +203,20 @@ impl Repository {
         mailmap: bool,
         ref_filter: Option<&RefFilter>,
     ) -> Result<Self> {
-        check_git_repository(path)?;
+        let (check, outputs) = thread::scope(|s| {
+            let check = s.spawn(|| {
+                git_command(path)
+                    .args(["rev-parse", "--is-inside-work-tree", "--is-bare-repository"])
+                    .output()
+            });
+            let outputs = read_state_outputs(path, mailmap);
+            (join(check), outputs)
+        });
+        check_git_repository(path, check)?;
+        let outputs = outputs?;
 
-        let (mut ref_map, head) = load_refs(path);
+        let (mut ref_map, head) = parse_refs(&outputs.refs, &outputs.current_branch);
+        let (stashes, stash_ref_map) = parse_stashes(&outputs.stashes);
 
         let applied_filter = ref_filter
             .map(|filter| apply_ref_filter(&ref_map, filter))
@@ -213,7 +224,6 @@ impl Repository {
 
         let commits = match &applied_filter {
             None => {
-                let stashes = load_all_stashes(path, mailmap);
                 let revisions = LogRevisions::All {
                     head: &head,
                     stashes: &stashes,
@@ -239,7 +249,6 @@ impl Repository {
         let children_map = build_children_map(&commits);
         let commit_map = to_commit_map(commits);
 
-        let stash_ref_map = load_stashes_as_refs(path);
         merge_ref_maps(&mut ref_map, stash_ref_map);
 
         let mut repository = Self::new(
@@ -342,12 +351,8 @@ impl Repository {
     }
 }
 
-fn check_git_repository(path: &Path) -> Result<()> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree", "--is-bare-repository"])
-        .current_dir(path)
-        .output()
-        .map_err(|err| format!("failed to run git in {}: {err}", path.display()))?;
+fn check_git_repository(path: &Path, output: io::Result<Output>) -> Result<()> {
+    let output = output.map_err(|err| format!("failed to run git in {}: {err}", path.display()))?;
 
     // On success, rev-parse prints one `true` or `false` line per flag.
     // Either `true` is enough since we accept work tree and bare repository paths.
@@ -459,7 +464,6 @@ fn load_all_commits(
         SortCommit::Topological => "--topo-order",
     })
     .arg(format!("--pretty={}", load_commits_format(mailmap)))
-    .arg("--date=iso-strict")
     .arg("-z"); // use NUL as a delimiter
 
     if let LogRevisions::All { head, stashes } = revisions {
@@ -512,54 +516,19 @@ fn load_all_commits(
     commits
 }
 
-fn load_all_stashes(path: &Path, mailmap: bool) -> Vec<Commit> {
-    let mut cmd = Command::new("git")
-        .arg("stash")
-        .arg("list")
-        .arg(format!("--pretty={}", load_commits_format(mailmap)))
-        .arg("--date=iso-strict")
-        .arg("-z") // use NUL as a delimiter
-        .current_dir(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let stdout = cmd.stdout.take().expect("failed to open stdout");
-
-    let reader = BufReader::new(stdout);
-
-    let mut commits = Vec::new();
-
-    for bytes in reader.split(b'\0') {
-        let bytes = bytes.unwrap();
-        let s = String::from_utf8_lossy(&bytes);
-
-        let parts: Vec<&str> = s.split('\x1f').collect();
-        if parts.len() != COMMIT_FIELDS {
-            panic!("unexpected number of parts: {} [{}]", parts.len(), s);
-        }
-
-        commits.push(parse_commit(&parts));
-    }
-
-    cmd.wait().unwrap();
-
-    commits
-}
-
 /// Number of fields in [`load_commits_format`].
 const COMMIT_FIELDS: usize = 9;
 
 /// The body is left out: it is a large part of the output and only the commit detail shows it.
+/// Dates use `%aI` and `%cI` rather than `--date`, which would also change stash names (`%gd`).
 fn load_commits_format(mailmap: bool) -> String {
     // The uppercase name/email placeholders (`%aN`, `%aE`, `%cN`, `%cE`) resolve
     // identities through the repository's .mailmap, while the lowercase variants
     // use the raw values recorded in each commit.
     let format = if mailmap {
-        ["%H", "%aN", "%aE", "%ad", "%cN", "%cE", "%cd", "%s", "%P"]
+        ["%H", "%aN", "%aE", "%aI", "%cN", "%cE", "%cI", "%s", "%P"]
     } else {
-        ["%H", "%an", "%ae", "%ad", "%cn", "%ce", "%cd", "%s", "%P"]
+        ["%H", "%an", "%ae", "%aI", "%cn", "%ce", "%cI", "%s", "%P"]
     };
     format.join("%x1f") // use Unit Separator as a delimiter
 }
@@ -616,6 +585,27 @@ fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
     handle
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+struct StateOutputs {
+    refs: Vec<u8>,
+    current_branch: Vec<u8>,
+    stashes: Vec<u8>,
+}
+
+/// Runs the git commands a load reads besides `git log`, at the same time.
+fn read_state_outputs(path: &Path, mailmap: bool) -> io::Result<StateOutputs> {
+    let stash_format = format!("--pretty=%gd%x1f{}", load_commits_format(mailmap));
+    thread::scope(|s| {
+        let refs = s.spawn(|| git_stdout(path, &["show-ref", "--head", "--dereference"]));
+        let current_branch = s.spawn(|| git_stdout(path, &["branch", "--show-current"]));
+        let stashes = git_stdout(path, &["stash", "list", &stash_format, "-z"]);
+        Ok(StateOutputs {
+            refs: join(refs)?,
+            current_branch: join(current_branch)?,
+            stashes: stashes?,
+        })
+    })
 }
 
 fn parse_iso_date(s: &str) -> ZonedDateTime {
@@ -680,26 +670,13 @@ fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<C
     ret
 }
 
-fn load_refs(path: &Path) -> (RefMap, Head) {
-    let mut cmd = Command::new("git")
-        .arg("show-ref")
-        .arg("--head")
-        .arg("--dereference")
-        .current_dir(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let stdout = cmd.stdout.take().expect("failed to open stdout");
-
-    let reader = BufReader::new(stdout);
-
+/// `git show-ref --head --dereference` output, with `git branch --show-current` output for HEAD.
+fn parse_refs(refs: &[u8], current_branch: &[u8]) -> (RefMap, Head) {
     let mut ref_map = RefMap::default();
     let mut tag_map: FxHashMap<String, Ref> = FxHashMap::default();
     let mut head: Head = Head::None;
 
-    for line in reader.lines() {
+    for line in refs.lines() {
         let line = line.unwrap();
 
         let parts: Vec<&str> = line.split(' ').collect();
@@ -711,7 +688,7 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
         let refs = parts[1];
 
         if refs == "HEAD" {
-            head = if let Some(branch) = get_current_branch(path) {
+            head = if let Some(branch) = current_branch.lines().next().and_then(|line| line.ok()) {
                 Head::Branch { name: branch }
             } else {
                 Head::Detached {
@@ -733,53 +710,38 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
 
     ref_map.values_mut().for_each(|refs| refs.sort());
 
-    cmd.wait().unwrap();
-
     (ref_map, head)
 }
 
-fn load_stashes_as_refs(path: &Path) -> RefMap {
-    let format = ["%gd", "%H", "%s"].join("%x1f"); // use Unit Separator as a delimiter
-    let mut cmd = Command::new("git")
-        .arg("stash")
-        .arg("list")
-        .arg(format!("--format={format}"))
-        .current_dir(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let stdout = cmd.stdout.take().expect("failed to open stdout");
-
-    let reader = BufReader::new(stdout);
-
+/// `git stash list` output in the format of [`read_state_outputs`]: the stash commits, and the
+/// stashes as refs.
+fn parse_stashes(output: &[u8]) -> (Vec<Commit>, RefMap) {
+    let mut commits = Vec::new();
     let mut ref_map = RefMap::default();
 
-    for line in reader.lines() {
-        let line = line.unwrap();
+    for bytes in BufRead::split(output, b'\0') {
+        let bytes = bytes.unwrap();
+        let s = String::from_utf8_lossy(&bytes);
 
-        let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() != 3 {
-            panic!("unexpected number of parts: {} [{}]", parts.len(), line);
+        let parts: Vec<&str> = s.split('\x1f').collect();
+        if parts.len() != COMMIT_FIELDS + 1 {
+            panic!("unexpected number of parts: {} [{}]", parts.len(), s);
         }
 
-        let name = parts[0];
-        let hash = parts[1];
-        let subject = parts[2];
-
+        let commit = parse_commit(&parts[1..]);
         let r = Ref::Stash {
-            name: name.into(),
-            message: subject.into(),
-            target: hash.into(),
+            name: parts[0].into(),
+            message: commit.subject.clone(),
+            target: commit.commit_hash.clone(),
         };
-
-        ref_map.entry(hash.into()).or_default().push(r);
+        ref_map
+            .entry(commit.commit_hash.clone())
+            .or_default()
+            .push(r);
+        commits.push(commit);
     }
 
-    cmd.wait().unwrap();
-
-    ref_map
+    (commits, ref_map)
 }
 
 fn merge_ref_maps(m1: &mut RefMap, m2: RefMap) {
@@ -817,31 +779,6 @@ fn parse_tag_refs(hash: &str, refs: &str) -> Option<Ref> {
     } else {
         None
     }
-}
-
-fn get_current_branch(path: &Path) -> Option<String> {
-    let mut cmd = Command::new("git")
-        .arg("branch")
-        .arg("--show-current")
-        .current_dir(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let stdout = cmd.stdout.take().expect("failed to open stdout");
-
-    let reader = BufReader::new(stdout);
-
-    let branch = if let Some(line) = reader.lines().next() {
-        line.ok()
-    } else {
-        None
-    };
-
-    cmd.wait().unwrap();
-
-    branch
 }
 
 #[derive(Debug)]

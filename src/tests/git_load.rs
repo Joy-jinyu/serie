@@ -1,7 +1,9 @@
 use std::{path::Path, process::Command};
 
+use rstest::rstest;
+
 use crate::{
-    git::{self, RefFilter, Repository},
+    git::{self, Ref, RefFilter, RefSelection, Repository},
     ref_filter_tests::build_fixture,
 };
 
@@ -37,6 +39,13 @@ fn git(path: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn release_filter() -> Option<RefFilter> {
+    Some(RefFilter {
+        selection: RefSelection::Patterns(vec!["release-*".into()]),
+        primary_branch: None,
+    })
 }
 
 #[test]
@@ -76,5 +85,54 @@ fn commit_detail_body_matches_git_for_every_commit() -> TestResult {
         let (detail, _) = repository.commit_detail(&commit.commit_hash);
         assert_eq!(detail.body.trim_end(), expected, "{}", commit.subject);
     }
+    Ok(())
+}
+
+#[rstest]
+#[case::all_refs(None)]
+#[case::filtered(release_filter())]
+fn stash_is_a_ref_with_its_message(#[case] filter: Option<RefFilter>) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let stash = git(dir.path(), &["rev-parse", "stash@{0}"]);
+    let message = git(dir.path(), &["log", "-1", "--format=%s", "stash@{0}"]);
+
+    let repository = load(dir.path(), false, filter.clone())?;
+
+    let stashes: Vec<&Ref> = repository
+        .all_refs()
+        .into_iter()
+        .filter(|r| matches!(r, Ref::Stash { .. }))
+        .collect();
+    assert_eq!(
+        stashes,
+        [&Ref::Stash {
+            name: "stash@{0}".into(),
+            message: message.clone(),
+            target: stash.as_str().into(),
+        }]
+    );
+    // Without a filter the stash is also a commit in the list.
+    let listed = repository
+        .all_commits()
+        .iter()
+        .any(|c| c.commit_hash.as_str() == stash && c.subject == message);
+    assert_eq!(listed, filter.is_none());
+    Ok(())
+}
+
+#[test]
+fn not_a_repository_is_an_error() -> TestResult {
+    let dir = tempfile::tempdir()?;
+
+    let err = load(dir.path(), false, None).unwrap_err();
+
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "not a git repository (or any of the parent directories): {}",
+            dir.path().display()
+        )
+    );
     Ok(())
 }
