@@ -423,8 +423,8 @@ impl<'a> CommitListState<'a> {
 
     /// Picks the window from the visible rows alone, so moving the selection within a screen never
     /// changes a graph image. The window shows as many visible commits as it can; a selected
-    /// commit outside it only gets an arrow. Among equal windows the leftmost wins, unpinned
-    /// first. With a lane limit, a window away from the left pins lane 0 in front of it, and
+    /// commit outside it only gets an arrow. Among equal windows an unpinned one wins, then the
+    /// leftmost. With a lane limit, a window away from the left pins lane 0 in front of it, and
     /// the window then has one lane less.
     fn next_graph_window(&self, needed: usize, lanes: usize) -> (usize, bool) {
         let graph = self.graph_image_manager.graph();
@@ -1082,23 +1082,9 @@ impl CommitList<'_> {
         let manager = &state.graph_image_manager;
         if let Some(column) = manager.column_image() {
             if let Some(trunk) = manager.trunk_column_image().filter(|_| pinned) {
-                draw_tall_image(
-                    buf,
-                    trunk,
-                    area.left(),
-                    trunk_width,
-                    area.top(),
-                    tmux_pane_origin,
-                );
+                draw_tall_image(buf, trunk, area.left(), trunk_width, area, tmux_pane_origin);
             }
-            draw_tall_image(
-                buf,
-                column,
-                image_left,
-                image_width,
-                area.top(),
-                tmux_pane_origin,
-            );
+            draw_tall_image(buf, column, image_left, image_width, area, tmux_pane_origin);
         }
         let tall = manager.draws_tall_images();
         self.rendering_commit_info_iter(state)
@@ -1418,19 +1404,19 @@ fn highlighted_spans(
     hm.into_spans()
 }
 
-/// `x` is the real buffer column, which the iTerm2 tmux passthrough positions the image at.
-/// Draws an image covering several rows from `(left, top)`: its first cell carries the image and
-/// every other covered cell is skipped by the buffer diff.
+/// Draws an image covering several rows of `area` from `(left, area.top())`: its first cell
+/// carries the image and every other covered cell is skipped by the buffer diff.
 fn draw_tall_image(
     buf: &mut Buffer,
     image: &PreparedImage,
     left: u16,
     width: u16,
-    top: u16,
+    area: Rect,
     tmux_pane_origin: Option<(u16, u16)>,
 ) {
+    let top = area.top();
     draw_image_cells(buf, image, left, width, top, tmux_pane_origin);
-    let height = (image.rows() as u16).min(buf.area.bottom().saturating_sub(top));
+    let height = (image.rows() as u16).min(area.height);
     let cells = (image.cells().len() as u16).min(width);
     for y in top + 1..top + height {
         for x in left..left + cells {
@@ -1441,6 +1427,7 @@ fn draw_tall_image(
     }
 }
 
+/// `x` is the real buffer column, which the iTerm2 tmux passthrough positions the image at.
 fn draw_image_cells(
     buf: &mut Buffer,
     image: &PreparedImage,
@@ -1950,6 +1937,26 @@ mod tests {
             // Four lanes, then seven when the list is wider; the rows stay the same.
             assert!(column(state, NARROW_LIST_WIDTH).contains("width=8;height=11;"));
             assert!(column(state, NARROW_LIST_WIDTH + 6).contains("width=14;height=11;"));
+        });
+    }
+
+    #[test]
+    fn test_iterm2_column_is_as_tall_as_the_rows_left_at_the_end() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = tmux_ctx();
+            // 11 commits in a list 15 rows high: the image covers 11 rows and the rest is left
+            // as plain cells.
+            let area = Rect::new(0, 0, w, 15);
+            state.reset_height(15);
+            state.update_list_width(w);
+            state.ensure_visible_graph_uploaded();
+            let mut buf = Buffer::empty(area);
+            CommitList::new(ctx).render(area, &mut buf, state);
+            assert!(buf[(1, 0)].symbol().contains("height=11;"));
+            assert_eq!(buf[(1, 10)].diff_option, CellDiffOption::Skip);
+            assert_eq!(buf[(1, 11)].diff_option, CellDiffOption::None);
+            assert_eq!(buf[(1, 11)].symbol(), " ");
         });
     }
 
