@@ -2044,9 +2044,15 @@ fn complex_002() -> TestResult {
                 })
                 .unwrap();
             connections
-                .entry((corner.edge_type, side.pos_x.abs_diff(corner.pos_x)))
+                .entry((
+                    corner.edge_type,
+                    usize::from(side.pos_x).abs_diff(usize::from(corner.pos_x)),
+                ))
                 .or_default()
-                .insert((side.pos_x.min(corner.pos_x), corner.associated_line_pos_x));
+                .insert((
+                    usize::from(side.pos_x).min(usize::from(corner.pos_x)),
+                    usize::from(corner.associated_line_pos_x),
+                ));
         }
     }
     for corner_type in [

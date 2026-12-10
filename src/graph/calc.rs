@@ -16,18 +16,23 @@ pub struct Graph<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Edge {
     pub edge_type: EdgeType,
-    pub pos_x: usize,
-    pub associated_line_pos_x: usize,
+    pub pos_x: u16,
+    pub associated_line_pos_x: u16,
 }
 
 impl Edge {
     pub fn new(edge_type: EdgeType, pos_x: usize, line_pos_x: usize) -> Self {
         Self {
             edge_type,
-            pos_x,
-            associated_line_pos_x: line_pos_x,
+            pos_x: edge_lane(pos_x),
+            associated_line_pos_x: edge_lane(line_pos_x),
         }
     }
+}
+
+/// Lanes past `u16::MAX` are stored as `u16::MAX`; `calc_graph` warns when that happens.
+fn edge_lane(pos_x: usize) -> u16 {
+    u16::try_from(pos_x).unwrap_or(u16::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,6 +60,17 @@ pub fn calc_graph<'a>(repository: &'a Repository, primary_branch: Option<&str>) 
 
     let (commit_pos_map, warning) = calc_commit_positions(&commits, repository, primary_branch);
     let (graph_edges, max_pos_x) = calc_edges(&commit_pos_map, &commits, repository);
+    let lane_warning = (max_pos_x > usize::from(u16::MAX)).then(|| {
+        format!(
+            "The graph has {} lanes; lanes past {} are drawn on the last one",
+            max_pos_x + 1,
+            usize::from(u16::MAX) + 1
+        )
+    });
+    let warning = match (warning, lane_warning) {
+        (Some(warning), Some(lane_warning)) => Some(format!("{warning}; {lane_warning}")),
+        (warning, lane_warning) => warning.or(lane_warning),
+    };
 
     Graph {
         commits,
@@ -82,8 +98,8 @@ pub fn row_lane_span(graph: &Graph, row: usize) -> Option<LaneSpan> {
             end: commit_x,
         },
         |span, edge| LaneSpan {
-            start: span.start.min(edge.pos_x),
-            end: span.end.max(edge.pos_x),
+            start: span.start.min(usize::from(edge.pos_x)),
+            end: span.end.max(usize::from(edge.pos_x)),
         },
     );
     Some(span)
@@ -390,7 +406,7 @@ fn calc_edges(
                     };
                     // Compare pointers: every commit lives once in the commit map, so equal pointers mean the same commit
                     if overlaps && !std::ptr::eq(edge.edge_parent_hash, hash) {
-                        occupied_columns[edge.edge.pos_x] = true;
+                        occupied_columns[usize::from(edge.edge.pos_x)] = true;
                     }
                 }
             }
@@ -425,11 +441,11 @@ fn calc_edges(
 
     let edges: Vec<Vec<Edge>> = edges
         .into_iter()
-        .map(|es| {
-            let mut es: Vec<Edge> = es.into_iter().map(|e| e.edge).collect();
-            es.sort_by_key(|e| (e.associated_line_pos_x, e.pos_x, e.edge_type));
-            es.dedup();
-            es
+        .map(|mut es| {
+            es.sort_by_key(|e| (e.edge.associated_line_pos_x, e.edge.pos_x, e.edge.edge_type));
+            es.dedup_by_key(|e| e.edge);
+            // Allocate each row at its final length instead of keeping the wrapped edges' buffer
+            es.iter().map(|e| e.edge).collect()
         })
         .collect();
 

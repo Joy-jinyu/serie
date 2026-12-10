@@ -20,7 +20,8 @@ fn graph_fingerprint() {
     let repos = std::env::var(REPOS_ENV).expect("set SERIE_GRAPH_FINGERPRINT_REPOS");
     for repo in repos.split(':') {
         for sort in [git::SortCommit::Chronological, git::SortCommit::Topological] {
-            let repository = git::Repository::load(Path::new(repo), sort, None, true, None).unwrap();
+            let repository =
+                git::Repository::load(Path::new(repo), sort, None, true, None).unwrap();
             for primary_branch in [None, Some("master")] {
                 let start = std::time::Instant::now();
                 let graph = graph::calc_graph(&repository, primary_branch);
