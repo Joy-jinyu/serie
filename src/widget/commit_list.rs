@@ -421,10 +421,12 @@ impl<'a> CommitListState<'a> {
         );
     }
 
-    /// Keeps the window while the selected row stays inside it, otherwise moves it the minimum
-    /// distance. The target is the selected row's whole span, or its commit lane if that is too wide.
-    /// With a lane limit, a window away from the left pins lane 0 in front of it, and lane 0
-    /// counts as visible; the window then has one lane less.
+    /// Keeps the window while it shows the selected commit, because moving it changes every
+    /// graph image on screen. Otherwise centers it on the target, so the lanes next to it need no
+    /// further move. The target is the selected row's whole span, or its commit lane if that is
+    /// too wide. With a lane limit, a window away from the left pins lane 0 in front of it, and
+    /// lane 0 counts as visible; the window then has one lane less. Once pinned it stays pinned
+    /// while truncated, because unpinning would redraw the screen to show the same lanes.
     fn next_graph_window(&self, needed: usize, lanes: usize) -> (usize, bool) {
         let graph = self.graph_image_manager.graph();
         let row = self.current_selected_index();
@@ -432,9 +434,13 @@ impl<'a> CommitListState<'a> {
             return (self.graph_lo.min(needed.saturating_sub(lanes)), false);
         };
         let (commit_lane, _) = graph.commit_pos_map[&graph.commits[row].commit_hash];
-        if self.layout.max_lanes == 0 || lanes < 2 {
+        let can_pin = self.layout.max_lanes != 0 && lanes >= 2;
+        if let Some(window) = self.kept_graph_window(commit_lane, needed, lanes, can_pin) {
+            return window;
+        }
+        if !can_pin {
             let target = fit_lane_span(span, lanes, commit_lane);
-            return (scroll_lo(self.graph_lo, target, lanes, 0, needed), false);
+            return (center_lo(target, lanes, 0, needed), false);
         }
 
         let window_lanes = lanes - 1;
@@ -447,21 +453,36 @@ impl<'a> CommitListState<'a> {
                 fit_lane_span(right_of_trunk, window_lanes, commit_lane)
             })
             .filter(|target| target.end > 0);
-        if self.graph_pinned {
-            let lo = self
-                .graph_lo
-                .clamp(1, needed.saturating_sub(window_lanes).max(1));
-            if pinned_target.is_none_or(|t| t.start >= lo && t.end < lo + window_lanes) {
-                return (lo, true);
-            }
-        }
         match pinned_target {
-            Some(target) if fit_lane_span(span, lanes, commit_lane).end >= lanes => {
-                let from = if self.graph_pinned { self.graph_lo } else { 1 };
-                (scroll_lo(from, target, window_lanes, 1, needed), true)
+            Some(target)
+                if self.graph_pinned || fit_lane_span(span, lanes, commit_lane).end >= lanes =>
+            {
+                (center_lo(target, window_lanes, 1, needed), true)
             }
             _ => (0, false),
         }
+    }
+
+    /// The current window, limited to the lanes needed now, if it still shows `commit_lane`.
+    fn kept_graph_window(
+        &self,
+        commit_lane: usize,
+        needed: usize,
+        lanes: usize,
+        can_pin: bool,
+    ) -> Option<(usize, bool)> {
+        if self.graph_pinned && can_pin {
+            let window_lanes = lanes - 1;
+            let lo = self
+                .graph_lo
+                .clamp(1, needed.saturating_sub(window_lanes).max(1));
+            let shown = commit_lane == 0 || (lo..lo + window_lanes).contains(&commit_lane);
+            return shown.then_some((lo, true));
+        }
+        let lo = self.graph_lo.min(needed.saturating_sub(lanes));
+        (lo..lo + lanes)
+            .contains(&commit_lane)
+            .then_some((lo, false))
     }
 
     /// Lane window drawn this frame when the graph is truncated. It excludes the pinned lane 0.
@@ -1424,18 +1445,13 @@ fn fit_lane_span(span: LaneSpan, lanes: usize, commit_lane: usize) -> LaneSpan {
     }
 }
 
-/// Moves `lo` the minimum distance that brings `target` into `[lo, lo + lanes)`.
-fn scroll_lo(lo: usize, target: LaneSpan, lanes: usize, min_lo: usize, needed: usize) -> usize {
+/// First lane of a `lanes` wide window centered on `target`, which must fit in it.
+fn center_lo(target: LaneSpan, lanes: usize, min_lo: usize, needed: usize) -> usize {
     let max_lo = needed.saturating_sub(lanes).max(min_lo);
-    let lo = lo.clamp(min_lo, max_lo);
-    let lo = if target.start < lo {
-        target.start
-    } else if target.end >= lo + lanes {
-        target.end + 1 - lanes
-    } else {
-        lo
-    };
-    lo.clamp(min_lo, max_lo)
+    let middle = (target.start + target.end) / 2;
+    middle
+        .saturating_sub(lanes.saturating_sub(1) / 2)
+        .clamp(min_lo, max_lo)
 }
 
 /// Puts the truncation marks in the cells on both sides of the window: an arrow towards the
@@ -1900,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn test_truncated_window_pans_minimum_distance() {
+    fn test_truncated_window_centers_on_a_commit_outside_it() {
         with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
             let w = NARROW_LIST_WIDTH;
             state.update_list_width(w);
@@ -1917,10 +1933,11 @@ mod tests {
                 select_row(state, row, w);
                 los.push(state.graph_lo);
             }
-            // Row 3 spans lanes 0..=3 and fits. Rows 4.. are wider, so their commit lane is kept
-            // in view. Moving back inside the window keeps it; row 2 fits only at 0. The root
-            // row's span is too wide and its commit lane 0 needs lo 0.
-            assert_eq!(los, vec![0, 0, 1, 2, 6, 6, 6, 0, 0]);
+            // Row 3's commit is in view. Row 4 is too wide, so the window centers on its commit
+            // lane 4, which also shows lane 5. Row 9 centers as far right as the lanes go, which
+            // keeps rows 7 and 6 in view. Row 2 fits and centers back at 0, where the root's
+            // commit lane 0 stays in view.
+            assert_eq!(los, vec![0, 0, 3, 3, 6, 6, 6, 0, 0]);
         });
     }
 
@@ -2000,17 +2017,17 @@ mod tests {
                 windows.push((state.graph_lo, state.graph_pinned));
             }
             // Row 9 pins lane 0 and shows lanes 7..10. Lane 0 stays visible, so selecting row 0
-            // keeps the window. Row 2 fits the plain left view again. Rows 5 and 8 scroll the
-            // pinned window by the minimum distance.
+            // keeps the window. Row 2 stays pinned with the window at lane 1. Rows 5 and 8 center
+            // the pinned window on their commit.
             assert_eq!(
                 windows,
                 vec![
                     (0, false),
                     (7, true),
                     (7, true),
-                    (0, false),
-                    (3, true),
-                    (6, true)
+                    (1, true),
+                    (4, true),
+                    (7, true)
                 ]
             );
         });
@@ -2057,11 +2074,46 @@ mod tests {
             assert_eq!(buf[(9, 9)].symbol(), " ");
             assert_eq!(buf[(2, 10)].symbol(), "┊");
 
-            select_row(state, 2, w); // Back to the plain left view.
+            // Back near the left, lane 0 stays pinned and the window starts at lane 1. That shows
+            // the same lanes as the plain left view without redrawing the screen.
+            select_row(state, 2, w);
+            assert!(!state.take_graph_width_changed());
             let buf = render(state);
-            assert!(buf[(1, 0)].symbol().contains("\x1b\x1b[1;2H"));
-            assert_eq!(buf[(0, 1)].symbol(), " ");
-            assert_eq!(buf[(9, 5)].symbol(), "▶");
+            assert!(buf[(0, 0)].symbol().contains("\x1b\x1b[1;1H"));
+            assert!(buf[(3, 0)].symbol().contains("\x1b\x1b[1;4H"));
+            assert_eq!(buf[(2, 2)].symbol(), "┊"); // Commit on lane 2, inside the window.
+            assert_eq!(buf[(9, 5)].symbol(), "▶"); // Commit on lane 5, right of lanes 1..4.
+        });
+    }
+
+    #[test]
+    fn test_window_showing_the_selected_commit_keeps_every_graph_cell() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = tmux_ctx();
+            let graph_cells = |state: &mut CommitListState| {
+                state.ensure_visible_graph_uploaded();
+                let area = Rect::new(0, 0, w, 11);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                let width = state.graph_area_cell_width();
+                (0..11u16)
+                    .flat_map(|y| (0..width).map(move |x| (x, y)))
+                    .map(|pos| buf[pos].symbol().to_string())
+                    .collect::<Vec<_>>()
+            };
+
+            state.update_list_width(w);
+            select_row(state, 4, w); // Lanes 3..7.
+            let before = graph_cells(state);
+            // Row 3's span 0..=3 would fit a window at 0, but its commit on lane 3 is shown.
+            select_row(state, 3, w);
+            assert_eq!(graph_cells(state), before);
+            select_row(state, 6, w);
+            assert_eq!(graph_cells(state), before);
+            // Lane 7 is outside, so the window moves and the images change.
+            select_row(state, 7, w);
+            assert_ne!(graph_cells(state), before);
         });
     }
 
