@@ -388,7 +388,8 @@ fn calc_edges(
                         EdgeType::Down | EdgeType::LeftTop | EdgeType::RightTop => y < pos_y,
                         _ => false,
                     };
-                    if edge.edge_parent_hash != hash && overlaps {
+                    // Compare pointers: every commit lives once in the commit map, so equal pointers mean the same commit
+                    if overlaps && !std::ptr::eq(edge.edge_parent_hash, hash) {
                         occupied_columns[edge.edge.pos_x] = true;
                     }
                 }
