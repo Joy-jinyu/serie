@@ -98,6 +98,8 @@ enum PendingClear {
     #[default]
     None,
     ViewImages,
+    /// The area a closed panel covered. Only its rows are written again.
+    Uncovered(Rect),
     Screen,
 }
 
@@ -318,8 +320,10 @@ impl App<'_> {
                 self.app_status.pending_clear = PendingClear::ViewImages;
             }
             AppEvent::CloseDetail => {
+                let covered = self.view.image_clear_area(self.app_status.view_area);
                 self.close_detail();
-                self.app_status.pending_clear = PendingClear::Screen;
+                self.app_status.pending_clear =
+                    covered.map_or(PendingClear::Screen, PendingClear::Uncovered);
             }
             AppEvent::OpenUserCommand(n) => {
                 self.open_user_command(n);
@@ -415,7 +419,10 @@ impl App<'_> {
         Ok(None)
     }
 
-    fn prepare_render(&mut self, terminal: &mut DefaultTerminal) -> Result<(), std::io::Error> {
+    fn prepare_render<B: Backend<Error = io::Error>>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<(), std::io::Error> {
         let area: Rect = terminal.size()?.into();
         let [view_area, _] = split_app_areas(area);
         self.update_state(view_area);
@@ -427,10 +434,14 @@ impl App<'_> {
         Ok(())
     }
 
-    fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<(), std::io::Error> {
+    fn draw<B: Backend<Error = io::Error>>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<(), std::io::Error> {
         match self.app_status.pending_clear {
             PendingClear::None => {}
             PendingClear::ViewImages => self.clear_view_image_area(terminal)?,
+            PendingClear::Uncovered(area) => self.draw_with_blank_area(terminal, area)?,
             PendingClear::Screen => {
                 self.ctx.image_protocol.clear();
                 clear_fullscreen(terminal)?;
@@ -637,13 +648,36 @@ impl App<'_> {
         self.ctx.tmux_pane_origin.set(origin);
     }
 
-    fn clear_view_image_area(&self, terminal: &mut DefaultTerminal) -> Result<(), std::io::Error> {
+    fn clear_view_image_area<B: Backend<Error = io::Error>>(
+        &self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<(), std::io::Error> {
         if let Some(area) = self.view.image_clear_area(self.app_status.view_area) {
             let area = area.intersection(terminal.size()?.into());
             for y in area.top()..area.bottom() {
                 self.ctx.image_protocol.clear_line(y);
             }
         }
+        Ok(())
+    }
+
+    /// Draws this frame with `area` left blank, so the next draw writes every cell of `area`.
+    /// Image cells skip the cells they cover, so text left there would show through the images.
+    fn draw_with_blank_area<B: Backend<Error = io::Error>>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        area: Rect,
+    ) -> Result<(), std::io::Error> {
+        // This frame already places the images outside `area`.
+        self.flush_pending_graph_uploads()?;
+        terminal.draw(|f| {
+            self.render(f);
+            let area = area.intersection(f.area());
+            let buf = f.buffer_mut();
+            for position in area.positions() {
+                buf[position].reset();
+            }
+        })?;
         Ok(())
     }
 
@@ -1125,6 +1159,10 @@ mod refs_list_tests;
 #[cfg(test)]
 #[path = "tests/app_events.rs"]
 mod events_tests;
+
+#[cfg(test)]
+#[path = "tests/app_detail_redraw.rs"]
+mod detail_redraw_tests;
 
 #[cfg(test)]
 mod tests {
