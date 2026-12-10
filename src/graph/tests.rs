@@ -1,3 +1,4 @@
+mod fingerprint;
 mod snapshot;
 
 use jiff::{civil::date, ToSpan};
