@@ -18,8 +18,8 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph},
     DefaultTerminal, Frame, Terminal,
 };
-use rustc_hash::FxHashSet;
 
+pub use crate::ref_filter::RefFilterChange;
 use crate::{
     color::{ColorTheme, GraphColorSet},
     config::{CoreConfig, CursorType, UiConfig, UserCommand, UserCommandType},
@@ -29,11 +29,15 @@ use crate::{
     },
     git::{Commit, CommitHash, FileChange, Head, Ref, RefKind, Repository},
     graph::GraphImageManager,
-    keybind::KeyBind,
+    keybind::{KeyBind, KeyScope},
     protocol::ImageProtocol,
+    ref_filter::{describe, SavedFilters},
     search::SearchOptions,
     view::{RefreshViewContext, View},
-    widget::commit_list::{CommitInfo, CommitListState, ListLayout, ListScroll},
+    widget::{
+        commit_list::{CommitInfo, CommitListState, ListLayout, ListScroll},
+        ref_filter_panel::{PanelSource, RefFilterPanelState},
+    },
 };
 
 #[derive(Debug, Default)]
@@ -71,16 +75,6 @@ pub enum Ret {
 pub struct RefreshRequest {
     pub context: RefreshViewContext,
     pub ref_filter: RefFilterChange,
-    /// Checks in the refs list not applied yet, for the next app.
-    pub ref_checks: Option<FxHashSet<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefFilterChange {
-    Keep,
-    /// Show only these full ref names (and the primary branch).
-    Apply(Vec<String>),
-    Clear,
 }
 
 #[derive(Debug)]
@@ -122,8 +116,7 @@ pub struct App<'a> {
     app_status: AppStatus,
     ctx: Rc<AppContext>,
     ec: &'a EventController,
-    /// Checked refs (full names) kept while the refs list is closed. `None` follows the applied filter.
-    ref_checks: Option<FxHashSet<String>>,
+    saved_filters: SavedFilters,
     /// An event taken from the queue that ended a batch; it is handled after the next frame.
     held_event: Option<AppEvent>,
     /// Scrolling the terminal moves the graph images along with the text.
@@ -140,7 +133,7 @@ impl<'a> App<'a> {
         graph_image_manager: GraphImageManager<'a>,
         graph_color_set: &'a GraphColorSet,
         initial_selection: InitialSelection,
-        ref_checks: Option<FxHashSet<String>>,
+        saved_filters: SavedFilters,
         ctx: Rc<AppContext>,
         ec: &'a EventController,
     ) -> Self {
@@ -183,7 +176,7 @@ impl<'a> App<'a> {
             app_status: AppStatus::default(),
             ctx,
             ec,
-            ref_checks,
+            saved_filters,
             held_event: None,
             scroll_moves_images: false,
             last_frame: None,
@@ -284,8 +277,11 @@ impl App<'_> {
                     }
                 }
 
-                let in_refs_list = matches!(self.view, View::Refs(_));
-                let user_event = self.ctx.keybind.get(&key, in_refs_list);
+                let scope = match self.view {
+                    View::RefFilter(_) => KeyScope::RefFilterPanel,
+                    _ => KeyScope::Global,
+                };
+                let user_event = self.ctx.keybind.get(&key, scope);
 
                 if let Some(UserEvent::Cancel) = user_event {
                     if !self.app_status.numeric_prefix.is_empty() {
@@ -363,6 +359,17 @@ impl App<'_> {
             AppEvent::CloseRefs => {
                 self.close_refs();
             }
+            AppEvent::OpenRefFilter => {
+                self.open_ref_filter();
+                self.app_status.pending_clear = PendingClear::ViewImages;
+            }
+            AppEvent::CloseRefFilter => {
+                let covered = self.view.image_clear_area(self.app_status.view_area);
+                self.close_ref_filter();
+                self.clear_status_line();
+                self.app_status.pending_clear =
+                    covered.map_or(PendingClear::Screen, PendingClear::Uncovered);
+            }
             AppEvent::OpenHelp => {
                 self.open_help();
                 self.app_status.pending_clear = PendingClear::ViewImages;
@@ -388,23 +395,24 @@ impl App<'_> {
                 let request = RefreshRequest {
                     context,
                     ref_filter: RefFilterChange::Keep,
-                    ref_checks: self.current_ref_checks(),
                 };
                 return Ok(Some(Ret::Refresh(request)));
             }
             AppEvent::ChangeRefFilter { context, change } => {
                 if change == RefFilterChange::Clear
                     && self.repository.filtered_ref_names().is_none()
+                    && !self.saved_filters.unloaded
                 {
+                    if matches!(self.view, View::RefFilter(_)) {
+                        self.handle_app_event(AppEvent::CloseRefFilter)?;
+                    }
                     self.info_notification("No ref filter is applied".into());
                     return Ok(None);
                 }
                 self.cleanup_graph_images()?;
-                // The checks now are the applied filter, or none after clearing it.
                 let request = RefreshRequest {
                     context,
                     ref_filter: change,
-                    ref_checks: None,
                 };
                 return Ok(Some(Ret::Refresh(request)));
             }
@@ -574,10 +582,10 @@ impl App<'_> {
 
 impl App<'_> {
     fn render_status_line(&self, f: &mut Frame, area: Rect) {
-        let ref_filter_status = self
-            .repository
-            .filtered_ref_names()
-            .map(|names| ref_filter_status(names.len()));
+        // Room in the content width after the numeric prefix and the gap before the status.
+        let room = (area.width as usize)
+            .saturating_sub(2 + Span::raw(self.app_status.numeric_prefix.as_str()).width() + 2);
+        let ref_filter_status = ref_filter_status(self.repository, room);
         let text: Line = match &self.app_status.status_line {
             StatusLine::None => {
                 let line = if self.app_status.numeric_prefix.is_empty() {
@@ -679,9 +687,49 @@ impl App<'_> {
     }
 }
 
-fn ref_filter_status(count: usize) -> String {
-    let unit = if count == 1 { "ref" } else { "refs" };
-    format!("filter: {count} {unit}")
+/// `filter: <description> (<count> branches)` while a ref filter is applied, with the description
+/// shortened to fit in `width` columns.
+fn ref_filter_status(repository: &Repository, width: usize) -> Option<String> {
+    let selection = repository.ref_selection()?;
+    let names = repository.filtered_ref_names()?;
+    let count = names.len();
+    let unit = match (
+        names.iter().any(|name| name.starts_with("refs/tags/")),
+        count,
+    ) {
+        (true, 1) => "ref",
+        (true, _) => "refs",
+        (false, 1) => "branch",
+        (false, _) => "branches",
+    };
+    let count = if count == 0 {
+        // The current branch on a detached HEAD
+        "HEAD commit".to_string()
+    } else {
+        format!("{count} {unit}")
+    };
+    let description = describe(selection);
+    let fixed = Span::raw(format!("filter:  ({count})")).width();
+    Some(format!(
+        "filter: {} ({count})",
+        shorten(&description, width.saturating_sub(fixed))
+    ))
+}
+
+/// `text` cut to `width` columns, ending with `…` when cut.
+fn shorten(text: &str, width: usize) -> String {
+    if Span::raw(text).width() <= width {
+        return text.to_string();
+    }
+    let mut shortened = String::new();
+    for c in text.chars() {
+        if Span::raw(format!("{shortened}{c}…")).width() > width {
+            break;
+        }
+        shortened.push(c);
+    }
+    shortened.push('…');
+    shortened
 }
 
 fn split_app_areas(area: Rect) -> [Rect; 2] {
@@ -963,30 +1011,49 @@ impl App<'_> {
         if let View::List(ref mut view) = self.view {
             let commit_list_state = view.take_list_state();
             let refs = self.repository.all_refs();
-            self.view = View::of_refs(
-                commit_list_state,
-                &refs,
-                self.ref_checks
-                    .as_ref()
-                    .or(self.repository.filtered_ref_names()),
-                self.ctx.clone(),
-                self.ec.sender(),
-            );
+            self.view = View::of_refs(commit_list_state, &refs, self.ctx.clone(), self.ec.sender());
         }
     }
 
     fn close_refs(&mut self) {
-        self.ref_checks = self.current_ref_checks();
         if let View::Refs(ref mut view) = self.view {
             let commit_list_state = view.take_list_state();
             self.view = View::of_list(commit_list_state, self.ctx.clone(), self.ec.sender());
         }
     }
 
-    fn current_ref_checks(&self) -> Option<FxHashSet<String>> {
-        match &self.view {
-            View::Refs(view) => Some(view.checked_ref_names().into_iter().collect()),
-            _ => self.ref_checks.clone(),
+    fn open_ref_filter(&mut self) {
+        if let View::List(ref mut view) = self.view {
+            let commit_list_state = view.take_list_state();
+            let refs = self.repository.all_refs();
+            let applied = self.repository.ref_selection().map(|selection| {
+                let names = self
+                    .repository
+                    .filtered_ref_names()
+                    .map(|names| names.iter().cloned().collect())
+                    .unwrap_or_default();
+                (selection, names)
+            });
+            let panel_state = RefFilterPanelState::new(PanelSource {
+                refs: &refs,
+                head: self.repository.head(),
+                main_branch: self.repository.main_branch(),
+                applied,
+                recent: &self.saved_filters.recent,
+            });
+            self.view = View::of_ref_filter(
+                commit_list_state,
+                panel_state,
+                self.ctx.clone(),
+                self.ec.sender(),
+            );
+        }
+    }
+
+    fn close_ref_filter(&mut self) {
+        if let View::RefFilter(ref mut view) = self.view {
+            let commit_list_state = view.take_list_state();
+            self.view = View::of_list(commit_list_state, self.ctx.clone(), self.ec.sender());
         }
     }
 
@@ -1114,7 +1181,16 @@ impl App<'_> {
     }
 }
 
-fn status_input_line<'a>(
+/// Byte index in `input`'s text of its cursor, which `tui_input` counts in characters.
+pub(crate) fn input_cursor_byte_index(input: &tui_input::Input) -> usize {
+    let value = input.value();
+    value
+        .char_indices()
+        .nth(input.cursor())
+        .map_or(value.len(), |(index, _)| index)
+}
+
+pub(crate) fn status_input_line<'a>(
     message: &'a str,
     cursor_byte_index: usize,
     cursor_type: &'a CursorType,
@@ -1277,6 +1353,14 @@ fn build_external_command_parameters<'a>(
 #[cfg(test)]
 #[path = "tests/app_refs_list.rs"]
 mod refs_list_tests;
+
+#[cfg(test)]
+#[path = "tests/app_ref_filter.rs"]
+mod ref_filter_panel_tests;
+
+#[cfg(test)]
+#[path = "tests/app_ref_filter_memory.rs"]
+mod ref_filter_memory_tests;
 
 #[cfg(test)]
 #[path = "tests/app_events.rs"]

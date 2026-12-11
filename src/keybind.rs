@@ -6,11 +6,20 @@ use crate::event::UserEvent;
 
 const DEFAULT_KEY_BIND: &str = include_str!("../assets/default-keybind.toml");
 
+/// Where a key is pressed, which decides the bindings it is looked up in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    Global,
+    /// The ref filter panel, where the input box takes every key but the panel's own keys,
+    /// `confirm`, `cancel` and `force_quit`: those keys come back as `UserEvent::Unknown`.
+    RefFilterPanel,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct KeyBind {
     global: FxHashMap<KeyEvent, UserEvent>,
-    /// Events for which `UserEvent::is_refs_list_only` holds. Inside the refs list they win over `global`.
-    refs_list: FxHashMap<KeyEvent, UserEvent>,
+    /// Events for which `UserEvent::is_ref_filter_panel_only` holds.
+    ref_filter_panel: FxHashMap<KeyEvent, UserEvent>,
 }
 
 impl KeyBind {
@@ -19,11 +28,10 @@ impl KeyBind {
             toml::from_str(DEFAULT_KEY_BIND).expect("default key bind should be correct");
 
         if let Some(custom_keybind_patch) = custom_keybind_patch {
-            // A key the user binds drops its defaults in both maps, so a default cannot shadow it in the refs list.
-            // Remove them all before inserting, so one key can still be bound in both maps by the patch itself.
-            for key_event in custom_keybind_patch.iter().map(|(key_event, _)| *key_event) {
-                keybind.global.remove(&key_event);
-                keybind.refs_list.remove(&key_event);
+            // A key the user binds drops its default in the map it is bound in, so the panel keeps
+            // its defaults when the same key is bound to a global event.
+            for (key_event, user_event) in custom_keybind_patch.iter() {
+                keybind.map_for_mut(user_event).remove(key_event);
             }
             for (key_event, user_event) in custom_keybind_patch.into_bindings() {
                 keybind.insert(key_event, user_event);
@@ -33,29 +41,40 @@ impl KeyBind {
         keybind
     }
 
-    /// The event bound to the key, looking at the refs list bindings first when it is open.
-    pub fn get(&self, key_event: &KeyEvent, in_refs_list: bool) -> Option<&UserEvent> {
-        in_refs_list
-            .then(|| self.refs_list.get(key_event))
-            .flatten()
-            .or_else(|| self.global.get(key_event))
+    /// The event bound to the key in `scope`.
+    pub fn get(&self, key_event: &KeyEvent, scope: KeyScope) -> Option<&UserEvent> {
+        match scope {
+            KeyScope::Global => self.global.get(key_event),
+            KeyScope::RefFilterPanel => self.ref_filter_panel.get(key_event).or_else(|| match self
+                .global
+                .get(key_event)
+            {
+                Some(event @ (UserEvent::Confirm | UserEvent::Cancel | UserEvent::ForceQuit)) => {
+                    Some(event)
+                }
+                _ => Some(&UserEvent::Unknown),
+            }),
+        }
+    }
+
+    fn map_for_mut(&mut self, user_event: &UserEvent) -> &mut FxHashMap<KeyEvent, UserEvent> {
+        if user_event.is_ref_filter_panel_only() {
+            &mut self.ref_filter_panel
+        } else {
+            &mut self.global
+        }
     }
 
     fn insert(&mut self, key_event: KeyEvent, user_event: UserEvent) -> Option<UserEvent> {
-        let map = if user_event.is_refs_list_only() {
-            &mut self.refs_list
-        } else {
-            &mut self.global
-        };
-        map.insert(key_event, user_event)
+        self.map_for_mut(&user_event).insert(key_event, user_event)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&KeyEvent, &UserEvent)> {
-        self.global.iter().chain(self.refs_list.iter())
+        self.global.iter().chain(self.ref_filter_panel.iter())
     }
 
     fn into_bindings(self) -> impl Iterator<Item = (KeyEvent, UserEvent)> {
-        self.global.into_iter().chain(self.refs_list)
+        self.global.into_iter().chain(self.ref_filter_panel)
     }
 
     pub fn keys_for_event(&self, user_event: UserEvent) -> Vec<String> {
@@ -333,7 +352,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            refs_list: FxHashMap::default(),
+            ref_filter_panel: FxHashMap::default(),
         };
 
         let actual: KeyBind = toml::from_str(toml).unwrap();
@@ -341,55 +360,111 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn test_refs_list_keys_win_only_inside_the_refs_list() {
-        let keybind = KeyBind::new(None);
-        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
-        let f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty());
-        let shift_f = KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT);
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
 
-        assert_eq!(keybind.get(&space, false), Some(&UserEvent::PageDown));
-        assert_eq!(keybind.get(&space, true), Some(&UserEvent::RefCheckToggle));
-        assert_eq!(keybind.get(&f, false), None);
-        assert_eq!(keybind.get(&f, true), Some(&UserEvent::RefFilterApply));
+    #[test]
+    fn test_panel_keys_win_in_the_panel_and_other_keys_are_typed() {
+        let keybind = KeyBind::new(None);
+        let panel = KeyScope::RefFilterPanel;
+        let space = key(KeyCode::Char(' '), KeyModifiers::empty());
+
         assert_eq!(
-            keybind.get(&shift_f, true),
+            keybind.get(&space, KeyScope::Global),
+            Some(&UserEvent::PageDown)
+        );
+        assert_eq!(keybind.get(&space, panel), Some(&UserEvent::RefFilterCheck));
+        let ctrl_t = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(
+            keybind.get(&ctrl_t, panel),
+            Some(&UserEvent::RefFilterTagsToggle)
+        );
+        for (code, modifiers, event) in [
+            (KeyCode::Up, KeyModifiers::empty(), UserEvent::RefFilterUp),
+            (
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL,
+                UserEvent::RefFilterUp,
+            ),
+            (
+                KeyCode::Down,
+                KeyModifiers::empty(),
+                UserEvent::RefFilterDown,
+            ),
+            (
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+                UserEvent::RefFilterDown,
+            ),
+            (KeyCode::Enter, KeyModifiers::empty(), UserEvent::Confirm),
+            (KeyCode::Esc, KeyModifiers::empty(), UserEvent::Cancel),
+            (
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                UserEvent::ForceQuit,
+            ),
+        ] {
+            assert_eq!(keybind.get(&key(code, modifiers), panel), Some(&event));
+        }
+        // Letters, Backspace and `q` edit the input.
+        for (code, modifiers) in [
+            (KeyCode::Char('j'), KeyModifiers::empty()),
+            (KeyCode::Char('q'), KeyModifiers::empty()),
+            (KeyCode::Char('B'), KeyModifiers::SHIFT),
+            (KeyCode::Char('1'), KeyModifiers::empty()),
+            (KeyCode::Backspace, KeyModifiers::empty()),
+        ] {
+            assert_eq!(
+                keybind.get(&key(code, modifiers), panel),
+                Some(&UserEvent::Unknown)
+            );
+        }
+        let b = key(KeyCode::Char('b'), KeyModifiers::empty());
+        assert_eq!(
+            keybind.get(&b, KeyScope::Global),
+            Some(&UserEvent::RefFilter)
+        );
+        let shift_b = key(KeyCode::Char('B'), KeyModifiers::SHIFT);
+        assert_eq!(
+            keybind.get(&shift_b, KeyScope::Global),
             Some(&UserEvent::RefFilterClear)
         );
-        // Keys without a refs list binding fall back to the other bindings.
-        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
-        assert_eq!(keybind.get(&tab, true), Some(&UserEvent::RefList));
     }
 
     #[test]
-    fn test_custom_keybind_moves_refs_list_event_to_another_key() {
-        let patch: KeyBind = toml::from_str(r#"ref_check_toggle = ["x"]"#).unwrap();
+    fn test_custom_keybind_adds_a_panel_key() {
+        let patch: KeyBind = toml::from_str(r#"ref_filter_check = ["alt-x"]"#).unwrap();
         let keybind = KeyBind::new(Some(patch));
-        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty());
+        let alt_x = key(KeyCode::Char('x'), KeyModifiers::ALT);
+        let space = key(KeyCode::Char(' '), KeyModifiers::empty());
 
-        assert_eq!(keybind.get(&x, true), Some(&UserEvent::RefCheckToggle));
-        assert_eq!(keybind.get(&x, false), None);
+        assert_eq!(
+            keybind.get(&alt_x, KeyScope::RefFilterPanel),
+            Some(&UserEvent::RefFilterCheck)
+        );
+        assert_eq!(keybind.get(&alt_x, KeyScope::Global), None);
+        // Like the other events, the default key stays bound too.
+        assert_eq!(
+            keybind.get(&space, KeyScope::RefFilterPanel),
+            Some(&UserEvent::RefFilterCheck)
+        );
     }
 
     #[test]
-    fn test_custom_keybind_can_bind_one_key_globally_and_in_refs_list() {
-        let patch: KeyBind =
-            toml::from_str("page_down = [\"space\"]\nref_check_toggle = [\"space\"]").unwrap();
+    fn test_binding_a_panel_key_globally_keeps_it_in_the_panel() {
+        let patch: KeyBind = toml::from_str(r#"navigate_up = ["up"]"#).unwrap();
         let keybind = KeyBind::new(Some(patch));
-        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+        let up = key(KeyCode::Up, KeyModifiers::empty());
 
-        assert_eq!(keybind.get(&space, false), Some(&UserEvent::PageDown));
-        assert_eq!(keybind.get(&space, true), Some(&UserEvent::RefCheckToggle));
-    }
-
-    #[test]
-    fn test_custom_keybind_wins_over_refs_list_default_key() {
-        let patch: KeyBind = toml::from_str(r#"short_copy = ["f"]"#).unwrap();
-        let keybind = KeyBind::new(Some(patch));
-        let f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty());
-
-        assert_eq!(keybind.get(&f, true), Some(&UserEvent::ShortCopy));
-        assert_eq!(keybind.get(&f, false), Some(&UserEvent::ShortCopy));
+        assert_eq!(
+            keybind.get(&up, KeyScope::Global),
+            Some(&UserEvent::NavigateUp)
+        );
+        assert_eq!(
+            keybind.get(&up, KeyScope::RefFilterPanel),
+            Some(&UserEvent::RefFilterUp)
+        );
     }
 
     #[rustfmt::skip]

@@ -8,17 +8,17 @@ use ratatui::{
     Terminal,
 };
 
-use super::{App, AppContext, InitialSelection, RefFilterChange, RefreshRequest, Ret};
+use super::{App, AppContext, InitialSelection, RefreshRequest, Ret};
 use crate::{
     color::{ColorTheme, GraphColorSet},
     config::{CoreConfig, GraphColorConfig, UiConfig},
     event::{AppEvent, EventController},
-    git::{RefFilter, RefSelection, Repository},
+    git::Repository,
     graph::{calc_graph, CellWidthType, GraphImageManager, GraphImageWidthMode, GraphStyle},
     keybind::KeyBind,
     protocol::ImageProtocol,
+    ref_filter::SavedFilters,
     ref_filter_tests::{buffer_lines, build_fixture, load},
-    test_support::git::GitRepository,
 };
 
 pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -58,6 +58,49 @@ pub(super) fn with_app_configured<R>(
     ui_config: UiConfig,
     f: impl FnOnce(&mut Session) -> R,
 ) -> R {
+    let setup = AppSetup {
+        image_protocol,
+        ui_config,
+        ..AppSetup::default()
+    };
+    with_app_setup(repository, request, setup, f)
+}
+
+/// What a test app is set up with besides the repository.
+pub(super) struct AppSetup {
+    pub(super) image_protocol: ImageProtocol,
+    pub(super) ui_config: UiConfig,
+    pub(super) saved_filters: SavedFilters,
+    pub(super) size: (u16, u16),
+    /// Sent to the app before the first frame, like `main` does.
+    pub(super) warnings: Vec<String>,
+}
+
+impl Default for AppSetup {
+    fn default() -> Self {
+        Self {
+            image_protocol: ImageProtocol::Iterm2 { tmux: false },
+            ui_config: UiConfig::default(),
+            saved_filters: SavedFilters::default(),
+            size: (100, 14),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn with_app_setup<R>(
+    repository: &Repository,
+    request: Option<RefreshRequest>,
+    setup: AppSetup,
+    f: impl FnOnce(&mut Session) -> R,
+) -> R {
+    let AppSetup {
+        image_protocol,
+        ui_config,
+        saved_filters,
+        size: (width, height),
+        warnings,
+    } = setup;
     let graph = calc_graph(repository, None);
     let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
     let graph_image_manager = GraphImageManager::new(
@@ -79,27 +122,30 @@ pub(super) fn with_app_configured<R>(
         tmux_pane_origin: Cell::new(None),
     });
     let ec = EventController::without_input();
-    let (context, ref_checks) = match request {
-        Some(request) => (Some(request.context), request.ref_checks),
-        None => (None, None),
-    };
+    let context = request.map(|request| request.context);
     let mut app = App::new(
         repository,
         graph_image_manager,
         &graph_color_set,
         InitialSelection::Latest,
-        ref_checks,
+        saved_filters,
         ctx,
         &ec,
     );
     let mut session = Session {
         app: &mut app,
         ec: &ec,
-        terminal: Terminal::new(TestBackend::new(100, 14)).unwrap(),
+        terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
     };
     session.render();
     if let Some(context) = context {
         session.app.init_with_context(context);
+    }
+    if !warnings.is_empty() {
+        session.ec.send(AppEvent::NotifyWarn(warnings.join("; ")));
+        while let Some(event) = session.ec.try_recv() {
+            session.app.handle_app_event(event).unwrap();
+        }
     }
     f(&mut session)
 }
@@ -112,7 +158,7 @@ pub(super) struct Session<'s, 'a> {
 
 impl Session<'_, '_> {
     /// Sends a key and every event it causes. `Some` when the app ends for a reload.
-    fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Ret> {
+    pub(super) fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Ret> {
         let mut next = Some(AppEvent::Key(KeyEvent::new(code, modifiers)));
         while let Some(event) = next {
             if let Some(ret) = self.app.handle_app_event(event).unwrap() {
@@ -123,7 +169,7 @@ impl Session<'_, '_> {
         None
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             assert!(self.press(KeyCode::Char(c), NONE).is_none());
         }
@@ -166,11 +212,15 @@ impl Session<'_, '_> {
         }
     }
 
-    fn status_line(&mut self) -> String {
+    pub(super) fn status_line(&mut self) -> String {
         self.render().last().unwrap().trim().to_string()
     }
 
-    fn refresh_request(&mut self, code: KeyCode, modifiers: KeyModifiers) -> RefreshRequest {
+    pub(super) fn refresh_request(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> RefreshRequest {
         match self.press(code, modifiers) {
             Some(Ret::Refresh(request)) => request,
             _ => panic!("expected a reload"),
@@ -236,58 +286,6 @@ fn search_lists_matching_refs_under_their_categories() -> TestResult {
 }
 
 #[test]
-fn a_checks_every_match_and_f_filters_to_them() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
-    let repository = load(dir.path(), None)?;
-
-    let request = with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        s.press(KeyCode::Char('/'), NONE);
-        s.type_text("release");
-        s.press(KeyCode::Enter, NONE);
-        s.press(KeyCode::Char('a'), NONE);
-        assert_eq!(
-            s.refs_rows(),
-            rows(&[
-                "▾ Branches",
-                "✓ release-1",
-                "✓ release-2",
-                "▾ Tags",
-                "✓ rc-release"
-            ])
-        );
-        s.refresh_request(KeyCode::Char('f'), NONE)
-    });
-    assert_eq!(
-        request.ref_filter,
-        RefFilterChange::Apply(rows(&[
-            "refs/heads/release-1",
-            "refs/heads/release-2",
-            "refs/tags/rc-release"
-        ]))
-    );
-
-    let filtered = Repository::load(
-        dir.path(),
-        crate::git::SortCommit::Chronological,
-        None,
-        false,
-        Some(&RefFilter {
-            selection: RefSelection::Names(match request.ref_filter {
-                RefFilterChange::Apply(ref names) => names.clone(),
-                _ => unreachable!(),
-            }),
-            primary_branch: None,
-        }),
-    )?;
-    with_app(&filtered, Some(request), |s| {
-        assert_eq!(s.status_line(), "filter: 3 refs");
-    });
-    Ok(())
-}
-
-#[test]
 fn keys_typed_into_the_search_only_edit_the_query() -> TestResult {
     let dir = tempfile::tempdir()?;
     build_fixture(dir.path());
@@ -296,158 +294,11 @@ fn keys_typed_into_the_search_only_edit_the_query() -> TestResult {
     with_app(&repository, None, |s| {
         s.press(KeyCode::Tab, NONE);
         s.press(KeyCode::Char('/'), NONE);
-        // `f`, `a`, Space and `q` are bound in the refs list, but here they are text.
-        for c in ['f', 'a', ' ', 'q'] {
+        // `b`, Space and `q` are bound elsewhere, but here they are text.
+        for c in ['b', ' ', 'q'] {
             assert!(s.press(KeyCode::Char(c), NONE).is_none(), "{c:?} acted");
         }
-        assert!(s.status_line().starts_with("/fa q"), "{}", s.status_line());
-        assert!(s.refs_rows().iter().all(|row| !row.contains('✓')));
-    });
-    Ok(())
-}
-
-#[test]
-fn a_outside_search_checks_the_opened_part_and_shift_a_unchecks_all() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
-    let repository = load(dir.path(), None)?;
-
-    with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        // Check a tag that the tree hides, through a search.
-        s.press(KeyCode::Char('/'), NONE);
-        s.type_text("v1.0");
-        s.press(KeyCode::Enter, NONE);
-        s.press(KeyCode::Char(' '), NONE);
-        s.press(KeyCode::Esc, NONE);
-        // Esc opened Tags to keep v1.0 selected. `a` checks the opened Branches and Tags,
-        // not the collapsed Remotes.
-        s.press(KeyCode::Char('a'), NONE);
-        let request = s.press(KeyCode::Char('f'), NONE);
-        match request {
-            Some(Ret::Refresh(request)) => assert_eq!(
-                request.ref_filter,
-                RefFilterChange::Apply(rows(&[
-                    "refs/heads/feature",
-                    "refs/heads/master",
-                    "refs/heads/release-1",
-                    "refs/heads/release-2",
-                    "refs/heads/wip",
-                    "refs/tags/feature",
-                    "refs/tags/rc-release",
-                    "refs/tags/v1.0",
-                    "refs/tags/v2.0",
-                ]))
-            ),
-            _ => panic!("expected a reload"),
-        }
-    });
-
-    with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        s.press(KeyCode::Char('a'), NONE);
-        s.press(KeyCode::Char('/'), NONE);
-        s.type_text("master");
-        s.press(KeyCode::Enter, NONE);
-        // Shift-A also unchecks refs the search hides.
-        s.press(KeyCode::Char('A'), SHIFT);
-        s.press(KeyCode::Esc, NONE);
-        assert!(s.refs_rows().iter().all(|row| !row.contains('✓')));
-        s.press(KeyCode::Char('f'), NONE);
-        assert!(s.status_line().contains("No refs checked"));
-    });
-    Ok(())
-}
-
-#[test]
-fn unapplied_checks_survive_reopening_and_refreshing() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
-    let repository = load(dir.path(), None)?;
-
-    let request = with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        s.press(KeyCode::Char('j'), NONE); // feature
-        s.press(KeyCode::Char('j'), NONE); // master
-        s.press(KeyCode::Char(' '), NONE);
-        s.press(KeyCode::Char('j'), NONE); // release-1
-        s.press(KeyCode::Char('j'), NONE); // release-2
-        s.press(KeyCode::Char(' '), NONE);
-        s.press(KeyCode::Tab, NONE);
-        assert!(s.refs_rows().is_empty());
-        s.press(KeyCode::Tab, NONE);
-        assert!(s.refs_rows().contains(&"✓ master".to_string()));
-        assert!(s.refs_rows().contains(&"✓ release-2".to_string()));
-        s.refresh_request(KeyCode::Char('R'), SHIFT)
-    });
-    assert_eq!(request.ref_filter, RefFilterChange::Keep);
-
-    // Refreshed with the refs list open: it comes back with the checks.
-    let repository = load(dir.path(), None)?;
-    let request = with_app(&repository, Some(request), |s| {
-        let refs = s.refs_rows();
-        assert!(refs.contains(&"✓ master".to_string()), "{refs:?}");
-        assert!(refs.contains(&"✓ release-2".to_string()), "{refs:?}");
-        // Close it, then refresh from the commit list.
-        s.press(KeyCode::Tab, NONE);
-        s.refresh_request(KeyCode::Char('R'), SHIFT)
-    });
-
-    // release-2 is deleted before the reload: its check is dropped, master's stays.
-    GitRepository::new(dir.path()).branch_d("release-2");
-    let repository = load(dir.path(), None)?;
-    with_app(&repository, Some(request), |s| {
-        s.press(KeyCode::Tab, NONE);
-        let refs = s.refs_rows();
-        assert!(refs.contains(&"✓ master".to_string()), "{refs:?}");
-        assert!(
-            refs.iter().all(|row| !row.contains("release-2")),
-            "{refs:?}"
-        );
-        match s.press(KeyCode::Char('f'), NONE) {
-            Some(Ret::Refresh(request)) => assert_eq!(
-                request.ref_filter,
-                RefFilterChange::Apply(rows(&["refs/heads/master"]))
-            ),
-            _ => panic!("expected a reload"),
-        }
-    });
-    Ok(())
-}
-
-#[test]
-fn clearing_the_filter_drops_unapplied_checks() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
-
-    // Without a filter, F only says so.
-    let repository = load(dir.path(), None)?;
-    with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        assert!(s.press(KeyCode::Char('F'), SHIFT).is_none());
-        assert_eq!(s.status_line(), "No ref filter is applied");
-    });
-
-    let filter = RefFilter {
-        selection: RefSelection::Patterns(rows(&["release-1"])),
-        primary_branch: None,
-    };
-    let repository = load(dir.path(), Some(filter))?;
-    let request = with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        assert!(s.refs_rows().contains(&"✓ release-1".to_string()));
-        s.press(KeyCode::Char('j'), NONE); // feature
-        s.press(KeyCode::Char(' '), NONE);
-        s.refresh_request(KeyCode::Char('F'), SHIFT)
-    });
-    assert_eq!(request.ref_filter, RefFilterChange::Clear);
-
-    let repository = load(dir.path(), None)?;
-    with_app(&repository, Some(request), |s| {
-        let refs = s.refs_rows();
-        assert!(refs.contains(&"▾ Branches".to_string()), "{refs:?}");
-        assert!(refs.iter().all(|row| !row.contains('✓')), "{refs:?}");
-        assert!(!s.status_line().contains("filter:"));
+        assert!(s.status_line().starts_with("/b q"), "{}", s.status_line());
     });
     Ok(())
 }
@@ -486,34 +337,6 @@ fn typing_a_query_scrolls_the_matches_into_view() -> TestResult {
 }
 
 #[test]
-fn no_match_leaves_nothing_to_check() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
-    let repository = load(dir.path(), None)?;
-
-    with_app(&repository, None, |s| {
-        s.press(KeyCode::Tab, NONE);
-        s.press(KeyCode::Char('j'), NONE); // feature, so a ref is selected when the search starts
-        s.press(KeyCode::Char('/'), NONE);
-        s.type_text("master"); // selects the first match, master
-        s.type_text("x");
-        assert!(
-            s.status_line().ends_with("0 matching refs"),
-            "{}",
-            s.status_line()
-        );
-        s.press(KeyCode::Enter, NONE);
-        s.press(KeyCode::Char(' '), NONE);
-        s.press(KeyCode::Char('a'), NONE);
-        s.press(KeyCode::Esc, NONE);
-        assert!(s.refs_rows().iter().all(|row| !row.contains('✓')));
-        assert!(s.press(KeyCode::Char('f'), NONE).is_none());
-        assert!(s.status_line().contains("No refs checked"));
-    });
-    Ok(())
-}
-
-#[test]
 fn emptying_the_query_keeps_the_selected_ref() -> TestResult {
     let dir = tempfile::tempdir()?;
     build_fixture(dir.path());
@@ -529,15 +352,77 @@ fn emptying_the_query_keeps_the_selected_ref() -> TestResult {
         }
         s.press(KeyCode::Esc, NONE);
         // The tree opened up to origin/master, and it is still the selected ref.
-        assert!(s.refs_rows().contains(&"master".to_string()));
-        s.press(KeyCode::Char(' '), NONE);
-        match s.press(KeyCode::Char('f'), NONE) {
-            Some(Ret::Refresh(request)) => assert_eq!(
-                request.ref_filter,
-                RefFilterChange::Apply(rows(&["refs/remotes/origin/master"]))
-            ),
-            _ => panic!("expected a reload"),
+        assert_eq!(
+            s.refs_rows(),
+            rows(&[
+                "▾ Branches",
+                "feature",
+                "master",
+                "release-1",
+                "release-2",
+                "wip",
+                "▾ Remotes",
+                "▾ origin",
+                "master",
+                "▸ Tags",
+                "▸ Stashes"
+            ])
+        );
+    });
+    Ok(())
+}
+
+#[test]
+fn the_refs_list_only_browses_and_old_filter_keys_do_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app(&repository, None, |s| {
+        s.press(KeyCode::Tab, NONE);
+        s.press(KeyCode::Char('j'), NONE); // feature
+        let before = s.refs_rows();
+        for (code, modifiers) in [
+            (KeyCode::Char(' '), NONE),
+            (KeyCode::Char('f'), NONE),
+            (KeyCode::Char('F'), SHIFT),
+            (KeyCode::Char('a'), NONE),
+            (KeyCode::Char('A'), SHIFT),
+        ] {
+            assert!(s.press(code, modifiers).is_none(), "{code:?} reloaded");
         }
+        let after = s.refs_rows();
+        assert_eq!(after, before);
+        assert!(after
+            .iter()
+            .all(|row| !row.contains('✓') && !row.contains("[x]")));
+        // Browsing still works: open Tags.
+        s.press(KeyCode::Char('G'), SHIFT); // Stashes
+        s.press(KeyCode::Char('k'), NONE); // Tags
+        s.press(KeyCode::Char('l'), NONE);
+        assert!(s.refs_rows().contains(&"v2.0".to_string()));
+    });
+    Ok(())
+}
+
+#[test]
+fn refreshing_with_the_refs_list_open_keeps_it_open_where_it_was() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    let request = with_app(&repository, None, |s| {
+        s.press(KeyCode::Tab, NONE);
+        s.press(KeyCode::Char('G'), SHIFT); // Stashes
+        s.press(KeyCode::Char('k'), NONE); // Tags
+        s.press(KeyCode::Char('l'), NONE);
+        s.refresh_request(KeyCode::Char('R'), SHIFT)
+    });
+    let repository = load(dir.path(), None)?;
+    with_app(&repository, Some(request), |s| {
+        let rows = s.refs_rows();
+        assert!(rows.contains(&"▾ Tags".to_string()), "{rows:?}");
+        assert!(rows.contains(&"v1.0".to_string()), "{rows:?}");
     });
     Ok(())
 }

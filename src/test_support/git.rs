@@ -75,6 +75,10 @@ impl<'a> GitRepository<'a> {
         self.run(&["update-ref", ref_name, target], "");
     }
 
+    pub fn symbolic_ref(&self, name: &str, target: &str) {
+        self.run(&["symbolic-ref", name, target], "");
+    }
+
     pub fn stash(&self, date: &str) {
         let dummy_file_path = self.path.join("stash.txt");
         std::fs::File::create(dummy_file_path).unwrap();

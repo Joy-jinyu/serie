@@ -843,6 +843,29 @@ impl<'a> CommitListState<'a> {
         }
     }
 
+    pub fn selected_commit_timestamp(&self) -> i64 {
+        self.commits[self.current_selected_index()]
+            .commit
+            .committer_date
+            .timestamp()
+            .as_second()
+    }
+
+    /// Selects the commit, or when it is not listed, the first listed commit committed at or
+    /// before `timestamp`, else the last one.
+    pub fn select_commit_hash_or_nearest(&mut self, commit_hash: &CommitHash, timestamp: i64) {
+        if self.commit_hash_set.contains(commit_hash) {
+            self.select_commit_hash(commit_hash);
+            return;
+        }
+        let index = self
+            .commits
+            .iter()
+            .position(|info| info.commit.committer_date.timestamp().as_second() <= timestamp)
+            .unwrap_or(self.total.saturating_sub(1));
+        self.select_index(index);
+    }
+
     pub fn select_commit_hash(&mut self, commit_hash: &CommitHash) {
         if !self.commit_hash_set.contains(commit_hash) {
             return;
@@ -992,12 +1015,7 @@ impl<'a> CommitListState<'a> {
     }
 
     pub fn search_query_cursor_byte_index(&self) -> usize {
-        let query = self.search_input.value();
-        query
-            .char_indices()
-            .nth(self.search_input.cursor())
-            .map_or(query.len(), |(index, _)| index)
-            + 1 // add 1 for "/"
+        crate::app::input_cursor_byte_index(&self.search_input) + 1 // add 1 for "/"
     }
 
     fn update_search_matches(&mut self) {

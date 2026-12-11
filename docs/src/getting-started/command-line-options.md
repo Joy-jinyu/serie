@@ -101,6 +101,8 @@ Patterns are matched against the short names shown in the refs list: `master` fo
 
 When filtering, Serie runs `git log` with the matched refs only, plus the [primary branch](#-b---primary-branch-branch) when it exists. Stashes and `HEAD` are not loaded, unless the branch `HEAD` points to is matched. Commit rows only label the matched refs and the primary branch. When no ref matches at startup, Serie exits with an error; when the refs are gone by a later refresh, it shows all refs with a warning.
 
-Inside the app, refs can be checked in the refs list with <kbd>Space</kbd> and filtered with <kbd>f</kbd>, and <kbd>F</kbd> clears the filter. The refs matched by `--refs` start checked. Refreshing keeps the filter, and the status line shows `filter: N refs` while it is applied.
+Inside the app, the [ref filter panel](../keybindings/index.md#ref-filter) (<kbd>b</kbd>) changes the filter, and <kbd>B</kbd> shows all refs again. Reopened, the panel offers the `--refs` patterns as a preset row with the cursor on it, so <kbd>Enter</kbd> keeps them patterns. Refreshing keeps the filter, and the status line shows `filter: <description> (N branches)` while it is applied.
 
-This value overrides `core.option.refs` in the config file. An empty value, `--refs ''`, shows all refs.
+A filter applied in the app, or <kbd>B</kbd>, is remembered for the repository (keyed by the absolute path of its git common directory) in `$XDG_STATE_HOME/serie/ref-filters.toml`, or `~/.local/state/serie/ref-filters.toml` when `XDG_STATE_HOME` is not set, together with the three most recent filters. The next run in the same repository starts with it. When a remembered filter matches no ref, all refs are shown with a warning in the status line, and the filter stays remembered; a state file that cannot be read is ignored with a warning, and moved aside to `ref-filters.toml.broken` the next time a filter is saved.
+
+The filter a run starts with is, in order of precedence: `--refs`, the remembered filter, then `core.option.refs` in the config file. An empty value, `--refs ''`, shows all refs for this run without changing what is remembered.

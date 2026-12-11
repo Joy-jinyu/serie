@@ -7,13 +7,12 @@ use ratatui::{
     style::Style,
     widgets::{Block, Borders, Padding, StatefulWidget},
 };
-use rustc_hash::FxHashSet;
 use semver::Version;
 use tui_input::{backend::crossterm::EventHandler, Input};
 
 use crate::{
     app::AppContext,
-    git::{full_ref_name, Ref, RefKey, RefKind},
+    git::{Ref, RefKey, RefKind},
 };
 
 const TREE_BRANCH_ROOT_IDENT: &str = "__branches__";
@@ -26,14 +25,9 @@ const TREE_REMOTE_ROOT_TEXT: &str = "Remotes";
 const TREE_TAG_ROOT_TEXT: &str = "Tags";
 const TREE_STASH_ROOT_TEXT: &str = "Stashes";
 
-const CHECKED_SYMBOL: &str = "✓ ";
-
 #[derive(Debug)]
 pub struct RefListState {
     roots: Vec<RefTreeNode>,
-    /// Refs that can be checked for the ref filter: branches, remote branches and tags.
-    checkable: FxHashSet<(RefKind, String)>,
-    checked: FxHashSet<(RefKind, String)>,
     visible_rows: Vec<VisibleRefRow>,
     selected: Vec<String>,
     opened: HashSet<Vec<String>>,
@@ -48,15 +42,8 @@ impl RefListState {
     pub fn new(refs: &[&Ref]) -> Self {
         let selected = vec![TREE_BRANCH_ROOT_IDENT.into()];
         let opened = HashSet::from([selected.clone()]);
-        let checkable = refs
-            .iter()
-            .filter(|r| r.kind() != RefKind::Stash)
-            .map(|r| (r.kind(), r.name().to_string()))
-            .collect();
         let mut state = Self {
             roots: build_ref_tree_nodes(refs),
-            checkable,
-            checked: FxHashSet::default(),
             visible_rows: Vec::new(),
             selected,
             opened,
@@ -129,49 +116,6 @@ impl RefListState {
 
     pub fn selected_ref_key(&self) -> Option<RefKey<'_>> {
         ref_key_of(&self.selected)
-    }
-
-    /// Checks the refs whose full names are given, such as `refs/heads/master`.
-    pub fn check_refs(&mut self, full_names: &FxHashSet<String>) {
-        self.checked = self
-            .checkable
-            .iter()
-            .filter(|(kind, name)| {
-                full_ref_name(*kind, name).is_some_and(|full_name| full_names.contains(&full_name))
-            })
-            .cloned()
-            .collect();
-    }
-
-    /// Checks or unchecks the selected ref. Category and directory nodes and stashes are left alone.
-    pub fn toggle_selected_check(&mut self) {
-        let Some((kind, name)) = self.selected_ref_key() else {
-            return;
-        };
-        let key = (kind, name.to_string());
-        if !self.checkable.contains(&key) {
-            return;
-        }
-        if !self.checked.remove(&key) {
-            self.checked.insert(key);
-        }
-    }
-
-    /// Checks every checkable ref in the visible rows: the opened part of the tree, or all search matches.
-    pub fn check_visible(&mut self) {
-        let keys: Vec<(RefKind, String)> = self
-            .visible_rows
-            .iter()
-            .filter_map(|row| ref_key_of(&row.identifier))
-            .map(|(kind, name)| (kind, name.to_string()))
-            .filter(|key| self.checkable.contains(key))
-            .collect();
-        self.checked.extend(keys);
-    }
-
-    /// Unchecks every ref, visible or not.
-    pub fn uncheck_all(&mut self) {
-        self.checked.clear();
     }
 
     pub fn is_search_editing(&self) -> bool {
@@ -249,12 +193,7 @@ impl RefListState {
     }
 
     pub fn search_query_cursor_byte_index(&self) -> usize {
-        let query = self.search_input.value();
-        query
-            .char_indices()
-            .nth(self.search_input.cursor())
-            .map_or(query.len(), |(index, _)| index)
-            + 1 // add 1 for "/"
+        crate::app::input_cursor_byte_index(&self.search_input) + 1 // add 1 for "/"
     }
 
     pub fn search_query(&self) -> &str {
@@ -267,22 +206,6 @@ impl RefListState {
             return 0;
         }
         self.visible_rows.iter().filter(|row| row.depth > 0).count()
-    }
-
-    /// Full names of the checked refs, sorted.
-    pub fn checked_ref_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .checked
-            .iter()
-            .filter_map(|(kind, name)| full_ref_name(*kind, name))
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn is_checked(&self, identifier: &[String]) -> bool {
-        ref_key_of(identifier)
-            .is_some_and(|(kind, name)| self.checked.contains(&(kind, name.to_string())))
     }
 
     pub fn selected_branch(&self) -> Option<String> {
@@ -512,11 +435,7 @@ impl StatefulWidget for RefList {
         {
             let y = inner.y + line as u16;
             let symbol = if !row.has_children {
-                if state.is_checked(&row.identifier) {
-                    CHECKED_SYMBOL
-                } else {
-                    "  "
-                }
+                "  "
             } else if row.expanded {
                 "▾ "
             } else {

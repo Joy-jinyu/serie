@@ -1,28 +1,11 @@
-use std::{cell::Cell, path::Path, path::PathBuf, rc::Rc};
+use std::path::Path;
 
-use ratatui::{
-    backend::TestBackend,
-    buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    style::Color,
-    Terminal,
-};
+use ratatui::buffer::Buffer;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    app::{AppContext, RefFilterChange},
-    color::{ColorTheme, GraphColorSet},
-    config::{CoreConfig, GraphColorConfig, UiConfig},
-    event::{test_channel, AppEvent, UserEventWithCount},
     git::{self, NoMatchingRefs, RefFilter, RefSelection, Repository},
-    graph::{calc_graph, CellWidthType, GraphImageManager, GraphImageWidthMode, GraphStyle},
-    initial_ref_selection,
-    keybind::KeyBind,
-    protocol::ImageProtocol,
-    search::SearchOptions,
     test_support::git::GitRepository,
-    view::View,
-    widget::commit_list::{CommitInfo, CommitListState, ListLayout},
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -283,29 +266,6 @@ fn filtered_repository_still_lists_every_ref() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn command_line_refs_win_over_config_and_empty_means_no_filter() {
-    let config = Some(vec!["v1.*".to_string()]);
-    let args = Some(vec!["origin/master".to_string(), " release-* ".to_string()]);
-
-    assert_eq!(
-        initial_ref_selection(args, config.clone()),
-        Some(RefSelection::Patterns(vec![
-            "origin/master".into(),
-            "release-*".into()
-        ]))
-    );
-    assert_eq!(
-        initial_ref_selection(None, config),
-        Some(RefSelection::Patterns(vec!["v1.*".into()]))
-    );
-    assert_eq!(
-        initial_ref_selection(Some(vec![String::new()]), Some(vec!["v1.*".into()])),
-        None
-    );
-    assert_eq!(initial_ref_selection(None, None), None);
-}
-
 pub(crate) fn buffer_lines(buffer: &Buffer) -> Vec<String> {
     let area = buffer.area;
     (area.top()..area.bottom())
@@ -317,176 +277,133 @@ pub(crate) fn buffer_lines(buffer: &Buffer) -> Vec<String> {
         .collect()
 }
 
-fn press(view: &mut View, keybind: &KeyBind, code: KeyCode, modifiers: KeyModifiers) {
-    let key = KeyEvent::new(code, modifiers);
-    let event = *keybind
-        .get(&key, true)
-        .expect("key is bound in the refs list");
-    view.handle_event(UserEventWithCount::from_event(event), key);
+fn selection(selection: RefSelection) -> Option<RefFilter> {
+    Some(RefFilter {
+        selection,
+        primary_branch: None,
+    })
 }
 
-fn render(view: &mut View, terminal: &mut Terminal<TestBackend>) -> Vec<String> {
-    terminal
-        .draw(|f| {
-            view.update_layout(f.area());
-            view.prepare_graph_uploads(None);
-            view.render(f, f.area());
-        })
-        .unwrap();
-    buffer_lines(terminal.backend().buffer())
+fn revisions(repository: &Repository) -> Vec<String> {
+    repository.log_revisions().unwrap_or_default().to_vec()
 }
 
-/// Runs `f` on the refs list opened over a repository loaded with `filter`.
-fn with_refs_view(
-    path: &Path,
-    filter: Option<RefFilter>,
-    f: impl FnOnce(
-        &Repository,
-        &mut View,
-        &mut Terminal<TestBackend>,
-        &KeyBind,
-        &std::sync::mpsc::Receiver<AppEvent>,
-    ),
-) -> TestResult {
-    let repository = load(path, filter)?;
-    let graph = calc_graph(&repository, None);
-    let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
-    let image_protocol = ImageProtocol::Iterm2 { tmux: false };
-    let graph_image_manager = GraphImageManager::new(
-        &graph,
-        &graph_color_set,
-        CellWidthType::Double,
-        GraphStyle::Rounded,
-        false,
-        GraphImageWidthMode::Compact,
-        image_protocol,
+#[test]
+fn contains_matches_branches_ignoring_case_and_tags_only_when_asked() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+
+    let branches = load(
+        dir.path(),
+        selection(RefSelection::Contains {
+            text: "RELEASE".into(),
+            tags: false,
+        }),
+    )?;
+    assert_eq!(
+        revisions(&branches),
+        ["refs/heads/release-1", "refs/heads/release-2"]
     );
-    let commits = graph
-        .commits
-        .iter()
-        .map(|c| CommitInfo::new(c, repository.refs(&c.commit_hash), Color::Reset))
-        .collect();
-    let list_state = CommitListState::new(
-        commits,
-        graph_image_manager,
-        ListLayout::from_config(&UiConfig::default().list),
-        repository.head(),
-        SearchOptions::default(),
-        0,
+
+    let with_tags = load(
+        dir.path(),
+        selection(RefSelection::Contains {
+            text: "release".into(),
+            tags: true,
+        }),
+    )?;
+    assert_eq!(
+        revisions(&with_tags),
+        [
+            "refs/heads/release-1",
+            "refs/heads/release-2",
+            "refs/tags/rc-release"
+        ]
     );
-    let ctx = Rc::new(AppContext {
-        repository_path: PathBuf::from(path),
-        keybind: KeyBind::new(None),
-        core_config: CoreConfig::default(),
-        ui_config: UiConfig::default(),
-        color_theme: ColorTheme::default(),
-        image_protocol,
-        tmux_pane_origin: Cell::new(None),
-    });
-    let (tx, rx) = test_channel();
-    let refs = repository.all_refs();
-    let mut view = View::of_refs(
-        list_state,
-        &refs,
-        repository.filtered_ref_names(),
-        ctx.clone(),
-        tx,
+
+    // Branches created later are included by the next load, whatever their case.
+    let git = GitRepository::new(dir.path());
+    git.update_ref("refs/heads/release-3", "master");
+    git.update_ref("refs/heads/fix/Pre-RELEASE", "master");
+    let later = load(
+        dir.path(),
+        selection(RefSelection::Contains {
+            text: "release".into(),
+            tags: false,
+        }),
+    )?;
+    assert_eq!(
+        revisions(&later),
+        [
+            "refs/heads/fix/Pre-RELEASE",
+            "refs/heads/release-1",
+            "refs/heads/release-2",
+            "refs/heads/release-3"
+        ]
     );
-    let mut terminal = Terminal::new(TestBackend::new(100, 12))?;
-    f(&repository, &mut view, &mut terminal, &ctx.keybind, &rx);
     Ok(())
 }
 
-fn line_with<'a>(lines: &'a [String], text: &str) -> &'a str {
-    lines
-        .iter()
-        .find(|line| line.contains(text))
-        .unwrap_or_else(|| panic!("no line with {text:?} in {lines:#?}"))
+#[test]
+fn current_follows_head_and_a_detached_head_loads_its_commit() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_fixture(dir.path());
+    let git = GitRepository::new(dir.path());
+
+    let on_wip = load(dir.path(), selection(RefSelection::Current))?;
+    assert_eq!(revisions(&on_wip), ["refs/heads/wip"]);
+    assert_eq!(subjects(&on_wip), ["c1", "c2", "w1"]);
+
+    git.checkout("release-1");
+    let on_release = load(dir.path(), selection(RefSelection::Current))?;
+    assert_eq!(revisions(&on_release), ["refs/heads/release-1"]);
+
+    git.checkout("release-2~0");
+    let detached = load(dir.path(), selection(RefSelection::Current))?;
+    let head = git.rev_parse_head();
+    assert_eq!(revisions(&detached), [head]);
+    assert_eq!(subjects(&detached), ["c1", "r2"]);
+    assert_eq!(detached.filtered_ref_names().map(|n| n.len()), Some(0));
+    Ok(())
 }
 
 #[test]
-fn refs_list_checks_the_filtered_refs_and_shows_their_labels() -> TestResult {
+fn main_branch_is_origin_head_or_the_first_existing_fallback() -> TestResult {
     let dir = tempfile::tempdir()?;
     build_fixture(dir.path());
+    let git = GitRepository::new(dir.path());
 
-    with_refs_view(
-        dir.path(),
-        patterns(&["release-*"], Some("master")),
-        |_, view, terminal, _, _| {
-            let lines = render(view, terminal);
-            assert!(line_with(&lines, "release-1  ").contains("✓ release-1"));
-            assert!(line_with(&lines, "release-2  ").contains("✓ release-2"));
-            // The primary branch is loaded but not checked.
-            assert!(lines.iter().all(|line| !line.contains("✓ master")));
-            assert!(lines.iter().all(|line| !line.contains("✓ feature")));
-            // Commit rows label only the filtered refs and the primary branch.
-            line_with(&lines, "(master) c2");
-            assert!(lines.iter().all(|line| !line.contains("v1.0")));
-        },
-    )
+    // Only origin/master and master exist: origin/master comes first.
+    let repository = load(dir.path(), selection(RefSelection::CurrentAndMain))?;
+    assert_eq!(repository.main_branch(), Some("refs/remotes/origin/master"));
+    assert_eq!(
+        revisions(&repository),
+        ["refs/heads/wip", "refs/remotes/origin/master"]
+    );
+
+    // origin/HEAD wins over the fallbacks.
+    git.update_ref("refs/remotes/origin/release-2", "release-2");
+    git.symbolic_ref("refs/remotes/origin/HEAD", "refs/remotes/origin/release-2");
+    let repository = load(dir.path(), None)?;
+    assert_eq!(
+        repository.main_branch(),
+        Some("refs/remotes/origin/release-2")
+    );
+    Ok(())
 }
 
 #[test]
-fn space_checks_a_ref_f_applies_and_shift_f_clears() -> TestResult {
+fn without_a_main_branch_current_and_main_is_the_current_branch() -> TestResult {
     let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
+    let git = GitRepository::new(dir.path());
+    git.init();
+    git.commit("c1", "2024-01-01");
+    git.checkout_b("topic");
+    git.commit("t1", "2024-01-02");
+    git.branch_d("master");
 
-    with_refs_view(dir.path(), None, |_, view, terminal, keybind, rx| {
-        let lines = render(view, terminal);
-        assert!(lines.iter().all(|line| !line.contains('✓')), "{lines:#?}");
-
-        // Branches -> feature -> master
-        press(view, keybind, KeyCode::Char('j'), KeyModifiers::NONE);
-        press(view, keybind, KeyCode::Char('j'), KeyModifiers::NONE);
-        press(view, keybind, KeyCode::Char(' '), KeyModifiers::NONE);
-        // -> release-1
-        press(view, keybind, KeyCode::Char('j'), KeyModifiers::NONE);
-        press(view, keybind, KeyCode::Char(' '), KeyModifiers::NONE);
-        let lines = render(view, terminal);
-        assert!(line_with(&lines, "master  ").contains("✓ master"));
-        assert!(line_with(&lines, "release-1  ").contains("✓ release-1"));
-        assert!(!line_with(&lines, "release-2  ").contains('✓'));
-
-        press(view, keybind, KeyCode::Char('f'), KeyModifiers::NONE);
-        match rx.try_recv() {
-            Ok(AppEvent::ChangeRefFilter { change, .. }) => assert_eq!(
-                change,
-                RefFilterChange::Apply(vec![
-                    "refs/heads/master".into(),
-                    "refs/heads/release-1".into()
-                ])
-            ),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        press(view, keybind, KeyCode::Char('F'), KeyModifiers::SHIFT);
-        match rx.try_recv() {
-            Ok(AppEvent::ChangeRefFilter { change, .. }) => {
-                assert_eq!(change, RefFilterChange::Clear)
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // Unchecking release-1 again leaves master only.
-        press(view, keybind, KeyCode::Char(' '), KeyModifiers::NONE);
-        let lines = render(view, terminal);
-        assert!(!line_with(&lines, "release-1  ").contains('✓'));
-    })
-}
-
-#[test]
-fn f_without_checked_refs_only_warns() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    build_fixture(dir.path());
-
-    with_refs_view(dir.path(), None, |_, view, _, keybind, rx| {
-        // The category root cannot be checked.
-        press(view, keybind, KeyCode::Char(' '), KeyModifiers::NONE);
-        press(view, keybind, KeyCode::Char('f'), KeyModifiers::NONE);
-        assert!(
-            matches!(rx.try_recv(), Ok(AppEvent::NotifyWarn(_))),
-            "expected a warning"
-        );
-        assert!(rx.try_recv().is_err(), "no other event");
-    })
+    let repository = load(dir.path(), selection(RefSelection::CurrentAndMain))?;
+    assert_eq!(repository.main_branch(), None);
+    assert_eq!(revisions(&repository), ["refs/heads/topic"]);
+    Ok(())
 }

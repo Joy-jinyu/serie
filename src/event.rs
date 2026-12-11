@@ -13,7 +13,7 @@ use serde::{
     Deserialize,
 };
 
-use crate::{app::RefFilterChange, view::RefreshViewContext};
+use crate::{ref_filter::RefFilterChange, view::RefreshViewContext};
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -27,6 +27,8 @@ pub enum AppEvent {
     CloseUserCommand,
     OpenRefs,
     CloseRefs,
+    OpenRefFilter,
+    CloseRefFilter,
     OpenHelp,
     CloseHelp,
     SelectNewerCommit,
@@ -69,13 +71,6 @@ impl Sender {
     pub fn send(&self, event: AppEvent) {
         self.tx.send(event).unwrap();
     }
-}
-
-/// A sender whose events the test reads from the returned receiver.
-#[cfg(test)]
-pub fn test_channel() -> (Sender, mpsc::Receiver<AppEvent>) {
-    let (tx, rx) = mpsc::channel();
-    (Sender { tx }, rx)
 }
 
 impl Debug for Sender {
@@ -271,11 +266,12 @@ pub enum UserEvent {
     Refresh,
     ShortCopy,
     FullCopy,
-    RefCheckToggle,
-    RefFilterApply,
+    RefFilter,
     RefFilterClear,
-    RefCheckAll,
-    RefUncheckAll,
+    RefFilterCheck,
+    RefFilterTagsToggle,
+    RefFilterUp,
+    RefFilterDown,
     Unknown,
 }
 
@@ -341,11 +337,12 @@ impl<'de> Deserialize<'de> for UserEvent {
                         "refresh" => Ok(UserEvent::Refresh),
                         "short_copy" => Ok(UserEvent::ShortCopy),
                         "full_copy" => Ok(UserEvent::FullCopy),
-                        "ref_check_toggle" => Ok(UserEvent::RefCheckToggle),
-                        "ref_filter_apply" => Ok(UserEvent::RefFilterApply),
+                        "ref_filter" => Ok(UserEvent::RefFilter),
                         "ref_filter_clear" => Ok(UserEvent::RefFilterClear),
-                        "ref_check_all" => Ok(UserEvent::RefCheckAll),
-                        "ref_uncheck_all" => Ok(UserEvent::RefUncheckAll),
+                        "ref_filter_check" => Ok(UserEvent::RefFilterCheck),
+                        "ref_filter_tags_toggle" => Ok(UserEvent::RefFilterTagsToggle),
+                        "ref_filter_up" => Ok(UserEvent::RefFilterUp),
+                        "ref_filter_down" => Ok(UserEvent::RefFilterDown),
                         _ => {
                             let msg = format!("Unknown user event: {value}");
                             Err(de::Error::custom(msg))
@@ -374,15 +371,14 @@ fn parse_user_command_number(s: &str) -> Option<usize> {
 }
 
 impl UserEvent {
-    /// Events bound only inside the refs list, where their keys win over the other bindings.
-    pub fn is_refs_list_only(&self) -> bool {
+    /// Events bound only inside the ref filter panel, see [`crate::keybind::KeyScope`].
+    pub fn is_ref_filter_panel_only(&self) -> bool {
         matches!(
             self,
-            UserEvent::RefCheckToggle
-                | UserEvent::RefFilterApply
-                | UserEvent::RefFilterClear
-                | UserEvent::RefCheckAll
-                | UserEvent::RefUncheckAll
+            UserEvent::RefFilterCheck
+                | UserEvent::RefFilterTagsToggle
+                | UserEvent::RefFilterUp
+                | UserEvent::RefFilterDown
         )
     }
 

@@ -247,6 +247,8 @@ fn build_lines(
         (vec![UserEvent::SelectBottom], "Select bottom of the screen".into()),
         (vec![UserEvent::Confirm], "Show commit details".into()),
         (vec![UserEvent::RefList], "Open refs list".into()),
+        (vec![UserEvent::RefFilter], "Open ref filter".into()),
+        (vec![UserEvent::RefFilterClear], "Show all refs (clear ref filter)".into()),
         (vec![UserEvent::Search], "Start search".into()),
         (vec![UserEvent::Cancel], "Cancel search".into()),
         (vec![UserEvent::GoToNext], "Go to next search match".into()),
@@ -293,16 +295,21 @@ fn build_lines(
         (vec![UserEvent::NavigateLeft], "Close node".into()),
         (vec![UserEvent::Refresh], "Refresh".into()),
         (vec![UserEvent::ShortCopy], "Copy ref name".into()),
-        (vec![UserEvent::RefCheckToggle], "Check/uncheck ref for filter".into()),
-        (vec![UserEvent::RefFilterApply], "Show only checked refs".into()),
-        (vec![UserEvent::RefFilterClear], "Clear ref filter".into()),
-        (vec![UserEvent::RefCheckAll], "Check all listed refs".into()),
-        (vec![UserEvent::RefUncheckAll], "Uncheck all refs".into()),
         (vec![UserEvent::Search], "Start search".into()),
         (vec![UserEvent::Confirm], "Apply search".into()),
         (vec![UserEvent::Cancel], "Cancel search".into()),
     ];
     let (refs_key_lines, refs_value_lines) = build_block_lines("Refs List:", refs_helps, color_theme, keybind);
+
+    let ref_filter_helps = vec![
+        (vec![UserEvent::Cancel], "Close without changing the filter".into()),
+        (vec![UserEvent::RefFilterDown], "Move down".into()),
+        (vec![UserEvent::RefFilterUp], "Move up".into()),
+        (vec![UserEvent::RefFilterCheck], "Check/uncheck branch".into()),
+        (vec![UserEvent::RefFilterTagsToggle], "Show/hide tags".into()),
+        (vec![UserEvent::Confirm], "Apply what the bottom line says (other keys are typed)".into()),
+    ];
+    let (ref_filter_key_lines, ref_filter_value_lines) = build_block_lines("Ref Filter:", ref_filter_helps, color_theme, keybind);
     
     let mut user_command_helps = vec![
         (vec![UserEvent::Cancel, UserEvent::Close], "Close user command".into()),
@@ -330,6 +337,7 @@ fn build_lines(
         list_key_lines,
         detail_key_lines,
         refs_key_lines,
+        ref_filter_key_lines,
         user_command_key_lines,
     ]);
     let value_lines = join_line_groups_with_empty(vec![
@@ -338,6 +346,7 @@ fn build_lines(
         list_value_lines,
         detail_value_lines,
         refs_value_lines,
+        ref_filter_value_lines,
         user_command_value_lines,
     ]);
 

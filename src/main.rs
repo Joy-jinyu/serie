@@ -8,6 +8,7 @@ mod git;
 mod graph;
 mod keybind;
 mod protocol;
+mod ref_filter;
 mod search;
 mod view;
 mod widget;
@@ -85,7 +86,8 @@ struct Args {
     #[arg(long, value_name = "N")]
     graph_max_lanes: Option<u16>,
 
-    /// Only show the refs matching these comma-separated glob patterns, plus the primary branch
+    /// Only show the refs matching these comma-separated glob patterns, plus the primary branch.
+    /// Overrides the remembered filter for this run; '' shows all refs
     #[arg(long, value_name = "PATTERNS", value_delimiter = ',')]
     refs: Option<Vec<String>>,
 }
@@ -190,20 +192,6 @@ impl From<Option<InitialSelection>> for app::InitialSelection {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Ref patterns from the command line, or else the config file. None or only empty patterns mean no filter.
-fn initial_ref_selection(
-    args_refs: Option<Vec<String>>,
-    config_refs: Option<Vec<String>>,
-) -> Option<git::RefSelection> {
-    let patterns: Vec<String> = args_refs
-        .or(config_refs)?
-        .into_iter()
-        .map(|pattern| pattern.trim().to_string())
-        .filter(|pattern| !pattern.is_empty())
-        .collect();
-    (!patterns.is_empty()).then_some(git::RefSelection::Patterns(patterns))
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     let (core_config, ui_config, graph_config, color_theme, keybind_patch) = config::load()?;
@@ -232,13 +220,13 @@ fn main() -> Result<()> {
         .into();
     let mailmap = core_config.git.mailmap;
     let primary_branch = args.primary_branch.filter(|s| !s.is_empty());
-    let mut ref_filter =
-        initial_ref_selection(args.refs, core_config.option.refs.clone()).map(|selection| {
-            git::RefFilter {
-                selection,
-                primary_branch: primary_branch.clone(),
-            }
-        });
+    let store = ref_filter::default_store(&args.repo);
+    let (mut filter_session, store_warning) = ref_filter::FilterSession::start(
+        args.refs,
+        store,
+        core_config.option.refs.clone(),
+        primary_branch.clone(),
+    );
 
     let graph_color_set = color::GraphColorSet::new(&graph_config.color);
 
@@ -254,31 +242,13 @@ fn main() -> Result<()> {
 
     let ec = event::EventController::init();
     let mut refresh_view_context = None;
-    let mut ref_checks = None;
     let mut terminal = None;
+    let mut warnings: Vec<String> = store_warning.into_iter().collect();
 
     let ret: Result<()> = (|| loop {
-        let repository = match git::Repository::load(
-            &ctx.repository_path,
-            order,
-            max_count,
-            mailmap,
-            ref_filter.as_ref(),
-        ) {
-            Ok(repository) => repository,
-            // Refs selected inside the app may be gone by the time they are loaded.
-            Err(err)
-                if terminal.is_some()
-                    && err.is::<git::NoMatchingRefs>()
-                    && ref_filter.take().is_some() =>
-            {
-                ec.send(event::AppEvent::NotifyWarn(format!(
-                    "{err}, showing all refs"
-                )));
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
+        let repository = filter_session.load(terminal.is_some(), &mut warnings, |filter| {
+            git::Repository::load(&ctx.repository_path, order, max_count, mailmap, filter)
+        })?;
 
         let graph = graph::calc_graph(&repository, primary_branch.as_deref());
 
@@ -287,6 +257,11 @@ fn main() -> Result<()> {
         if terminal.is_none() {
             terminal = Some(ratatui::init());
             app::init_focus_reporting(image_protocol);
+        }
+
+        if !warnings.is_empty() {
+            ec.send(event::AppEvent::NotifyWarn(warnings.join("; ")));
+            warnings.clear();
         }
 
         // A refresh that finds the repository unchanged runs a new app on the same graph.
@@ -306,7 +281,7 @@ fn main() -> Result<()> {
                 graph_image_manager,
                 &graph_color_set,
                 initial_selection,
-                ref_checks.take(),
+                filter_session.saved(),
                 ctx.clone(),
                 &ec,
             );
@@ -315,7 +290,6 @@ fn main() -> Result<()> {
                 Ret::Quit => return Ok(()),
                 Ret::Refresh(request) => {
                     refresh_view_context = Some(request.context);
-                    ref_checks = request.ref_checks;
                     if request.ref_filter != app::RefFilterChange::Keep
                         || !repository.is_unchanged()
                     {
@@ -325,18 +299,7 @@ fn main() -> Result<()> {
             }
         };
 
-        match ref_filter_change {
-            app::RefFilterChange::Keep => {}
-            app::RefFilterChange::Apply(names) => {
-                ref_filter = Some(git::RefFilter {
-                    selection: git::RefSelection::Names(names),
-                    primary_branch: primary_branch.clone(),
-                });
-            }
-            app::RefFilterChange::Clear => {
-                ref_filter = None;
-            }
-        }
+        warnings.extend(filter_session.change(ref_filter_change));
     })();
 
     if terminal.is_some() {

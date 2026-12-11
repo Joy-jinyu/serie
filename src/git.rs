@@ -112,24 +112,43 @@ impl Ref {
     }
 }
 
+const BRANCH_PREFIX: &str = "refs/heads/";
+const REMOTE_BRANCH_PREFIX: &str = "refs/remotes/";
+const TAG_PREFIX: &str = "refs/tags/";
+
 /// Full name of a branch, remote branch or tag from its short name. Stashes have none.
 pub fn full_ref_name(kind: RefKind, name: &str) -> Option<String> {
     let prefix = match kind {
-        RefKind::Branch => "refs/heads/",
-        RefKind::RemoteBranch => "refs/remotes/",
-        RefKind::Tag => "refs/tags/",
+        RefKind::Branch => BRANCH_PREFIX,
+        RefKind::RemoteBranch => REMOTE_BRANCH_PREFIX,
+        RefKind::Tag => TAG_PREFIX,
         RefKind::Stash => return None,
     };
     Some(format!("{prefix}{name}"))
 }
 
-/// Which refs to load commits from.
+/// Short name of a full ref name: `origin/master` for `refs/remotes/origin/master`.
+pub fn short_ref_name(full_name: &str) -> &str {
+    [BRANCH_PREFIX, REMOTE_BRANCH_PREFIX, TAG_PREFIX]
+        .iter()
+        .find_map(|prefix| full_name.strip_prefix(prefix))
+        .unwrap_or(full_name)
+}
+
+/// Which refs to load commits from. Resolved against the refs at every load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefSelection {
     /// Glob patterns (`*`, `?`) matched against short names such as `origin/release-*`.
     Patterns(Vec<String>),
     /// Full ref names such as `refs/heads/master`.
     Names(Vec<String>),
+    /// Branches and remote branches whose short name contains `text`, ignoring case, and tags too
+    /// when `tags`. Refs created later are included by the next load.
+    Contains { text: String, tags: bool },
+    /// The branch HEAD is on, or the HEAD commit when it is detached.
+    Current,
+    /// [`RefSelection::Current`] plus the main branch, see [`Repository::main_branch`].
+    CurrentAndMain,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,9 +178,11 @@ impl std::error::Error for NoMatchingRefs {}
 
 #[derive(Debug)]
 struct AppliedRefFilter {
+    selection: RefSelection,
     /// Full names the filter selected, without the primary branch.
     selected: FxHashSet<String>,
-    /// Full names passed to `git log` and shown as labels: `selected` plus the primary branch.
+    /// Revisions passed to `git log`: `selected`, the primary branch, and the HEAD commit when
+    /// the current branch is selected on a detached HEAD. Only the ref names are shown as labels.
     shown: Vec<String>,
 }
 
@@ -195,6 +216,8 @@ pub struct Repository {
     // to preserve order of the original commits from `git log`, we store the commit hashes
     commit_hashes: Vec<CommitHash>,
     ref_filter: Option<AppliedRefFilter>,
+    /// Full name of the main branch, see [`Repository::main_branch`].
+    main_branch: Option<String>,
     /// What the load read besides the commits, to tell whether a reload would change anything.
     state: Option<LoadedState>,
 }
@@ -205,6 +228,7 @@ pub struct Repository {
 struct RepositoryState {
     refs: Vec<u8>,
     current_branch: Vec<u8>,
+    origin_head: Vec<u8>,
     stashes: Vec<u8>,
     /// `mailmap.*` settings, read only when the mailmap is used.
     mailmap_config: Vec<u8>,
@@ -252,9 +276,10 @@ impl Repository {
 
         let (mut ref_map, head) = parse_refs(&state.refs, &state.current_branch);
         let (stashes, stash_ref_map) = parse_stashes(&state.stashes);
+        let main_branch = find_main_branch(&ref_map, &state.origin_head);
 
         let applied_filter = ref_filter
-            .map(|filter| apply_ref_filter(&ref_map, filter))
+            .map(|filter| apply_ref_filter(&ref_map, &head, main_branch.as_deref(), filter))
             .transpose()?;
 
         let commits = match &applied_filter {
@@ -295,6 +320,7 @@ impl Repository {
             commit_hashes,
         );
         repository.ref_filter = applied_filter;
+        repository.main_branch = main_branch;
         repository.state = Some(LoadedState {
             state,
             mailmap,
@@ -330,6 +356,7 @@ impl Repository {
             head,
             commit_hashes,
             ref_filter: None,
+            main_branch: None,
             state: None,
         }
     }
@@ -372,6 +399,25 @@ impl Repository {
     /// Full names selected by the applied ref filter, without the primary branch.
     pub fn filtered_ref_names(&self) -> Option<&FxHashSet<String>> {
         self.ref_filter.as_ref().map(|filter| &filter.selected)
+    }
+
+    /// The selection of the applied ref filter.
+    pub fn ref_selection(&self) -> Option<&RefSelection> {
+        self.ref_filter.as_ref().map(|filter| &filter.selection)
+    }
+
+    /// Revisions `git log` loaded the commits from, `None` without a ref filter.
+    #[cfg(test)]
+    pub fn log_revisions(&self) -> Option<&[String]> {
+        self.ref_filter
+            .as_ref()
+            .map(|filter| filter.shown.as_slice())
+    }
+
+    /// Full name of the branch `origin/HEAD` points to, or else the first existing one of
+    /// `origin/main`, `origin/master`, `main` and `master`.
+    pub fn main_branch(&self) -> Option<&str> {
+        self.main_branch.as_deref()
     }
 
     fn is_ref_shown(&self, r: &Ref) -> bool {
@@ -425,11 +471,23 @@ fn check_git_repository(path: &Path, output: io::Result<Output>) -> Result<()> {
     }
 }
 
-fn apply_ref_filter(ref_map: &RefMap, filter: &RefFilter) -> Result<AppliedRefFilter> {
+fn apply_ref_filter(
+    ref_map: &RefMap,
+    head: &Head,
+    main_branch: Option<&str>,
+    filter: &RefFilter,
+) -> Result<AppliedRefFilter> {
     let candidates = ref_map
         .values()
         .flatten()
         .filter_map(|r| r.full_name().map(|full_name| (r, full_name)));
+    let current = || -> Option<String> {
+        match head {
+            Head::Branch { name } => full_ref_name(RefKind::Branch, name)
+                .filter(|full_name| ref_exists(ref_map, full_name)),
+            Head::Detached { .. } | Head::None => None,
+        }
+    };
     let selected: FxHashSet<String> = match &filter.selection {
         RefSelection::Patterns(patterns) => candidates
             .filter(|(r, _)| patterns.iter().any(|pattern| glob_match(pattern, r.name())))
@@ -439,9 +497,29 @@ fn apply_ref_filter(ref_map: &RefMap, filter: &RefFilter) -> Result<AppliedRefFi
             .map(|(_, full_name)| full_name)
             .filter(|full_name| names.contains(full_name))
             .collect(),
+        RefSelection::Contains { text, tags } => {
+            let text = text.to_lowercase();
+            candidates
+                .filter(|(r, _)| is_filterable_branch(r) || (*tags && r.kind() == RefKind::Tag))
+                .filter(|(r, _)| r.name().to_lowercase().contains(&text))
+                .map(|(_, full_name)| full_name)
+                .collect()
+        }
+        RefSelection::Current => current().into_iter().collect(),
+        RefSelection::CurrentAndMain => current()
+            .into_iter()
+            .chain(main_branch.map(str::to_string))
+            .collect(),
+    };
+    // The current branch on a detached HEAD is the HEAD commit itself.
+    let detached = match (&filter.selection, head) {
+        (RefSelection::Current | RefSelection::CurrentAndMain, Head::Detached { target }) => {
+            Some(target.as_str().to_string())
+        }
+        _ => None,
     };
 
-    if selected.is_empty() {
+    if selected.is_empty() && detached.is_none() {
         return Err(NoMatchingRefs.into());
     }
 
@@ -454,11 +532,62 @@ fn apply_ref_filter(ref_map: &RefMap, filter: &RefFilter) -> Result<AppliedRefFi
             .flatten()
     });
 
-    let mut shown: Vec<String> = selected.iter().cloned().chain(primary).collect();
+    let mut shown: Vec<String> = selected
+        .iter()
+        .cloned()
+        .chain(primary)
+        .chain(detached)
+        .collect();
     shown.sort();
     shown.dedup();
 
-    Ok(AppliedRefFilter { selected, shown })
+    Ok(AppliedRefFilter {
+        selection: filter.selection.clone(),
+        selected,
+        shown,
+    })
+}
+
+fn ref_exists(ref_map: &RefMap, full_name: &str) -> bool {
+    ref_map
+        .values()
+        .flatten()
+        .any(|r| r.full_name().as_deref() == Some(full_name))
+}
+
+/// A branch or remote branch a filter can select: `origin/HEAD` only repeats another branch.
+pub fn is_filterable_branch(r: &Ref) -> bool {
+    match r {
+        Ref::Branch { .. } => true,
+        Ref::RemoteBranch { name, .. } => !name.ends_with("/HEAD"),
+        Ref::Tag { .. } | Ref::Stash { .. } => false,
+    }
+}
+
+/// `origin_head` is the output of `git symbolic-ref -q refs/remotes/origin/HEAD`.
+fn find_main_branch(ref_map: &RefMap, origin_head: &[u8]) -> Option<String> {
+    let origin_head = String::from_utf8_lossy(origin_head).trim().to_string();
+    let fallbacks = [
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "refs/heads/main",
+        "refs/heads/master",
+    ];
+    let found = std::iter::once(origin_head.as_str())
+        .chain(fallbacks)
+        .find(|full_name| !full_name.is_empty() && ref_exists(ref_map, full_name))
+        .map(str::to_string);
+    found
+}
+
+/// Absolute path of the directory git shares between the work trees of a repository.
+pub fn common_dir(path: &Path) -> Option<PathBuf> {
+    let output = git_stdout(path, &["rev-parse", "--git-common-dir"]).ok()?;
+    let dir = String::from_utf8_lossy(&output).trim().to_string();
+    if dir.is_empty() {
+        return None;
+    }
+    fs::canonicalize(path.join(dir)).ok()
 }
 
 /// Matches `*` (any characters, `/` included) and `?` (one character); everything else literally.
@@ -497,7 +626,7 @@ enum LogRevisions<'a> {
         head: &'a Head,
         stashes: &'a [Commit],
     },
-    /// Only these full ref names.
+    /// Only these revisions: full ref names, and the HEAD commit for a detached current branch.
     Refs(&'a [String]),
 }
 
@@ -642,6 +771,7 @@ fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
 struct StateOutputs {
     refs: Vec<u8>,
     current_branch: Vec<u8>,
+    origin_head: Vec<u8>,
     stashes: Vec<u8>,
     mailmap_config: Vec<u8>,
 }
@@ -652,6 +782,8 @@ fn read_state_outputs(path: &Path, mailmap: bool) -> io::Result<StateOutputs> {
     thread::scope(|s| {
         let refs = s.spawn(|| git_stdout(path, &["show-ref", "--head", "--dereference"]));
         let current_branch = s.spawn(|| git_stdout(path, &["branch", "--show-current"]));
+        let origin_head =
+            s.spawn(|| git_stdout(path, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]));
         let mailmap_config = s.spawn(|| {
             if mailmap {
                 git_stdout(path, &["config", "--get-regexp", r"^mailmap\."])
@@ -663,6 +795,7 @@ fn read_state_outputs(path: &Path, mailmap: bool) -> io::Result<StateOutputs> {
         Ok(StateOutputs {
             refs: join(refs)?,
             current_branch: join(current_branch)?,
+            origin_head: join(origin_head)?,
             stashes: stashes?,
             mailmap_config: join(mailmap_config)?,
         })
@@ -685,6 +818,7 @@ fn state_from_outputs(
     RepositoryState {
         refs: outputs.refs,
         current_branch: outputs.current_branch,
+        origin_head: outputs.origin_head,
         stashes: outputs.stashes,
         mailmap_config: outputs.mailmap_config,
         files,

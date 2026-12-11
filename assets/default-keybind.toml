@@ -35,12 +35,14 @@ fuzzy_toggle = ["ctrl-x"]
 mark_toggle = ["m"]
 refresh = ["shift-r"]
 
-# refs list only, these keys win over the other bindings there
-ref_check_toggle = ["space"]
-ref_filter_apply = ["f"]
-ref_filter_clear = ["shift-f"]
-ref_check_all = ["a"]
-ref_uncheck_all = ["shift-a"]
+ref_filter = ["b"]
+ref_filter_clear = ["shift-b"]
+
+# ref filter panel only; every other key there but confirm, cancel and force_quit is typed
+ref_filter_check = ["space"]
+ref_filter_tags_toggle = ["ctrl-t"]
+ref_filter_up = ["up", "ctrl-p"]
+ref_filter_down = ["down", "ctrl-n"]
 
 user_command_1 = ["d"]
 
