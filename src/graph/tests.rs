@@ -1,3 +1,4 @@
+mod column;
 mod fingerprint;
 mod snapshot;
 
