@@ -754,6 +754,24 @@
         "ref_list": {
           "$ref": "#/definitions/keybindArray"
         },
+        "ref_filter": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_clear": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_check": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_tags_toggle": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_up": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_down": {
+          "$ref": "#/definitions/keybindArray"
+        },
         "search": {
           "$ref": "#/definitions/keybindArray"
         },

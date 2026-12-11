@@ -5,10 +5,9 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     Frame,
 };
-use rustc_hash::FxHashSet;
 
 use crate::{
-    app::{AppContext, RefFilterChange},
+    app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::Ref,
     view::{ListRefreshViewContext, RefreshViewContext, RefsRefreshViewContext},
@@ -31,14 +30,10 @@ impl<'a> RefsView<'a> {
     pub fn new(
         commit_list_state: CommitListState<'a>,
         refs: &[&Ref],
-        checked_ref_names: Option<&FxHashSet<String>>,
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> RefsView<'a> {
-        let mut ref_list_state = RefListState::new(refs);
-        if let Some(names) = checked_ref_names {
-            ref_list_state.check_refs(names);
-        }
+        let ref_list_state = RefListState::new(refs);
         RefsView {
             commit_list_state: Some(commit_list_state),
             ref_list_state,
@@ -84,12 +79,6 @@ impl<'a> RefsView<'a> {
                 self.ref_list_state.start_search();
                 self.update_search_status();
             }
-            UserEvent::RefCheckAll => {
-                self.ref_list_state.check_visible();
-            }
-            UserEvent::RefUncheckAll => {
-                self.ref_list_state.uncheck_all();
-            }
             UserEvent::NavigateDown | UserEvent::SelectDown => {
                 for _ in 0..count {
                     self.ref_list_state.select_next();
@@ -126,15 +115,6 @@ impl<'a> RefsView<'a> {
             }
             UserEvent::Refresh => {
                 self.refresh();
-            }
-            UserEvent::RefCheckToggle => {
-                self.ref_list_state.toggle_selected_check();
-            }
-            UserEvent::RefFilterApply => {
-                self.apply_ref_filter();
-            }
-            UserEvent::RefFilterClear => {
-                self.change_ref_filter(RefFilterChange::Clear);
             }
             _ => {}
         }
@@ -264,27 +244,6 @@ impl<'a> RefsView<'a> {
             options: String::new(),
             matched: count > 0,
         });
-    }
-
-    /// Full names of the checked refs, including checks not applied yet.
-    pub fn checked_ref_names(&self) -> Vec<String> {
-        self.ref_list_state.checked_ref_names()
-    }
-
-    fn apply_ref_filter(&self) {
-        let names = self.ref_list_state.checked_ref_names();
-        if names.is_empty() {
-            self.tx.send(AppEvent::NotifyWarn(
-                "No refs checked, check refs to filter first".into(),
-            ));
-            return;
-        }
-        self.change_ref_filter(RefFilterChange::Apply(names));
-    }
-
-    fn change_ref_filter(&self, change: RefFilterChange) {
-        let context = self.refresh_context();
-        self.tx.send(AppEvent::ChangeRefFilter { context, change });
     }
 
     pub fn refresh(&self) {

@@ -188,7 +188,7 @@ The value specified in the command line argument takes precedence.
 
 ### `core.option.refs`
 
-Glob patterns of the refs to show, such as `["origin/master", "origin/release-*"]`. Only the commits reachable from the matched refs and the primary branch are loaded. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how patterns are matched.
+Glob patterns of the refs to show, such as `["origin/master", "origin/release-*"]`. Only the commits reachable from the matched refs and the primary branch are loaded. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how patterns are matched. A filter remembered for the repository from the [ref filter panel](../keybindings/index.md#ref-filter) takes precedence over this value.
 
 - type: `string[]`
 - default: none (all refs are shown)

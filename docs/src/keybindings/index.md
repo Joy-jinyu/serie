@@ -27,6 +27,8 @@ The default key bindings can be overridden.
 | <kbd>H/M/L</kbd>                     | Select top/middle/bottom of the screen             | `select_top` `select_middle` `select_bottom` |
 | <kbd>Enter</kbd>                     | Show commit details<br>Apply search (if searching) | `confirm`                                    |
 | <kbd>Tab</kbd>                       | Open refs list                                     | `ref_list`                                   |
+| <kbd>b</kbd>                         | Open ref filter                                    | `ref_filter`                                 |
+| <kbd>B</kbd>                         | Show all refs (clear ref filter)                   | `ref_filter_clear`                           |
 | <kbd>/</kbd>                         | Start search                                       | `search`                                     |
 | <kbd>Esc</kbd>                       | Cancel search                                      | `cancel`                                     |
 | <kbd>n/N</kbd>                       | Go to next/previous search match                   | `go_to_next` `go_to_previous`                |
@@ -65,18 +67,36 @@ The default key bindings can be overridden.
 | <kbd>Right/Left</kbd> <kbd>l/h</kbd>               | Open/Close node              | `navigate_right` `navigate_left` |
 | <kbd>R</kbd>                                       | Refresh                      | `refresh`                        |
 | <kbd>c</kbd>                                       | Copy ref name                | `short_copy`                     |
-| <kbd>Space</kbd>                                   | Check/uncheck ref for filter | `ref_check_toggle`               |
-| <kbd>f</kbd>                                       | Show only checked refs       | `ref_filter_apply`               |
-| <kbd>F</kbd>                                       | Clear ref filter             | `ref_filter_clear`               |
-| <kbd>a</kbd>                                       | Check all listed refs        | `ref_check_all`                  |
-| <kbd>A</kbd>                                       | Uncheck all refs             | `ref_uncheck_all`                |
 | <kbd>/</kbd>                                       | Start search                 | `search`                         |
 | <kbd>Enter</kbd>                                   | Apply search                 | `confirm`                        |
 | <kbd>Esc</kbd>                                     | Cancel search                | `cancel`                         |
 
-Searching lists only the refs whose names contain the query, ignoring case, under the categories that have a match. While typing, every key but <kbd>Enter</kbd> and <kbd>Esc</kbd> edits the query. <kbd>Enter</kbd> keeps the list filtered, and <kbd>Esc</kbd> shows the whole list again; when no search is active, <kbd>Esc</kbd> closes the refs list. <kbd>a</kbd> checks the refs currently listed: the opened part of the tree, or every match while searching. <kbd>A</kbd> unchecks all refs, listed or not. Checks that are not applied yet are kept when the refs list is closed and reopened, and when refreshing; checks of deleted refs are dropped.
+Searching lists only the refs whose names contain the query, ignoring case, under the categories that have a match. While typing, every key but <kbd>Enter</kbd> and <kbd>Esc</kbd> edits the query. <kbd>Enter</kbd> keeps the list filtered, and <kbd>Esc</kbd> shows the whole list again; when no search is active, <kbd>Esc</kbd> closes the refs list. The refs list only browses refs; to show only some of them, use the [ref filter](#ref-filter).
 
-The keys of `ref_check_toggle`, `ref_filter_apply`, `ref_filter_clear`, `ref_check_all` and `ref_uncheck_all` only work in the refs list, where their default keys take precedence over the default bindings of the same keys (<kbd>Space</kbd> still pages down in the commit list). A key you bind in the config file replaces these defaults everywhere. See [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for how the filter works.
+#### Ref Filter
+
+| Key                                     | Description                              | Corresponding keybind    |
+| --------------------------------------- | ---------------------------------------- | ------------------------ |
+| <kbd>Esc</kbd>                          | Close without changing the filter        | `cancel`                 |
+| <kbd>Down/Up</kbd> <kbd>Ctrl-n/p</kbd>  | Move down/up                             | `ref_filter_down` `ref_filter_up` |
+| <kbd>Space</kbd>                        | Check/uncheck the branch                 | `ref_filter_check`       |
+| <kbd>Ctrl-t</kbd>                       | Show/hide tags in the list               | `ref_filter_tags_toggle` |
+| <kbd>Enter</kbd>                        | Apply what the bottom line says          | `confirm`                |
+
+<kbd>b</kbd> opens the ref filter panel over the commit list. Every key other than the ones above (and `force_quit`) is typed into its input box, so <kbd>j</kbd>, <kbd>q</kbd> or <kbd>Backspace</kbd> edit the text. Typing lists the branches whose names contain the text, ignoring case: local branches first, with the current one first and marked with `*`, then remote branches. Tags are listed too after <kbd>Ctrl-t</kbd>. Above the list are presets: all branches, the current branch (the HEAD commit when HEAD is detached), the current branch plus the main branch (the branch `origin/HEAD` points to, or else the first of `origin/main`, `origin/master`, `main` and `master` that exists; the row is left out when none does), and up to three recently applied filters.
+
+<kbd>Enter</kbd> follows one rule, and the bottom line of the panel always says what it will do:
+
+1. When the cursor is on a preset, apply the preset.
+2. Otherwise, when branches are checked, show only the checked branches.
+3. Otherwise, when text is typed, show every branch whose name contains it. This is kept as a pattern, so branches created later that contain the text are shown too.
+4. Otherwise, show only the branch under the cursor.
+
+The filter applies at once and the panel closes. The status line then shows `filter: <description> (N branches)`, and the selected commit stays selected, or the nearest commit is selected when it is no longer listed. <kbd>B</kbd> in the commit list shows all refs again. Opening the panel again starts from the applied filter: its checks, its text, or its preset.
+
+The filter is remembered for each repository and applied the next time Serie opens it; see [`--refs`](../getting-started/command-line-options.md#--refs-patterns) for where it is kept and what takes precedence. Refreshing keeps the filter.
+
+The keys of `ref_filter_check`, `ref_filter_tags_toggle`, `ref_filter_up` and `ref_filter_down` only work in the panel, where they take precedence over the other bindings of the same keys (<kbd>Space</kbd> still pages down in the commit list).
 
 #### User Command
 

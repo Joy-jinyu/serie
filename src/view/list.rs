@@ -6,6 +6,7 @@ use crate::{
     app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::CommitHash,
+    ref_filter::RefFilterChange,
     view::{ListRefreshViewContext, RefreshViewContext},
     widget::commit_list::{CommitList, CommitListState, ListScroll, SearchState},
 };
@@ -165,6 +166,16 @@ impl<'a> ListView<'a> {
                 UserEvent::RefList => {
                     self.tx.send(AppEvent::OpenRefs);
                 }
+                UserEvent::RefFilter => {
+                    self.tx.send(AppEvent::OpenRefFilter);
+                }
+                UserEvent::RefFilterClear => {
+                    let list_context = ListRefreshViewContext::from(self.as_list_state());
+                    self.tx.send(AppEvent::ChangeRefFilter {
+                        context: RefreshViewContext::List { list_context },
+                        change: RefFilterChange::Clear,
+                    });
+                }
                 UserEvent::MarkToggle => {
                     self.as_mut_list_state().toggle_mark();
                 }
@@ -310,6 +321,7 @@ impl<'a> ListView<'a> {
     pub fn reset_commit_list_with(&mut self, list_context: &ListRefreshViewContext) {
         let ListRefreshViewContext {
             commit_hash,
+            commit_timestamp,
             marked_commit_hash,
             selected,
             height,
@@ -324,7 +336,10 @@ impl<'a> ListView<'a> {
         if *scroll_to_top {
             list_state.select_first();
         } else {
-            list_state.select_commit_hash(&CommitHash::from(commit_hash.as_str()));
+            list_state.select_commit_hash_or_nearest(
+                &CommitHash::from(commit_hash.as_str()),
+                *commit_timestamp,
+            );
             list_state.restore_selected_row(*selected);
         }
         if let Some(search_context) = search_context {
