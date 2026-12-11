@@ -8,10 +8,13 @@ use crate::{
     git::{Commit, CommitHash, FileChange, Ref},
     search::SearchOptions,
     view::{
-        detail::DetailView, help::HelpView, list::ListView, refs::RefsView,
-        user_command::UserCommandView,
+        detail::DetailView, help::HelpView, list::ListView, ref_filter::RefFilterView,
+        refs::RefsView, user_command::UserCommandView,
     },
-    widget::commit_list::{CommitListState, SearchRefreshContext},
+    widget::{
+        commit_list::{CommitListState, ListScroll, SearchRefreshContext},
+        ref_filter_panel::RefFilterPanelState,
+    },
 };
 
 #[derive(Debug, Default)]
@@ -22,6 +25,7 @@ pub enum View<'a> {
     Detail(Box<DetailView<'a>>),
     UserCommand(Box<UserCommandView<'a>>),
     Refs(Box<RefsView<'a>>),
+    RefFilter(Box<RefFilterView<'a>>),
     Help(Box<HelpView<'a>>),
 }
 
@@ -33,6 +37,7 @@ impl<'a> View<'a> {
             View::Detail(view) => view.handle_event(event_with_count, key_event),
             View::UserCommand(view) => view.handle_event(event_with_count, key_event),
             View::Refs(view) => view.handle_event(event_with_count, key_event),
+            View::RefFilter(view) => view.handle_event(event_with_count, key_event),
             View::Help(view) => view.handle_event(event_with_count, key_event),
         }
     }
@@ -44,6 +49,7 @@ impl<'a> View<'a> {
             View::Detail(view) => view.render(f, area),
             View::UserCommand(view) => view.render(f, area),
             View::Refs(view) => view.render(f, area),
+            View::RefFilter(view) => view.render(f, area),
             View::Help(view) => view.render(f, area),
         }
     }
@@ -55,18 +61,54 @@ impl<'a> View<'a> {
             View::Detail(view) => view.update_layout(area),
             View::UserCommand(view) => view.update_layout(area),
             View::Refs(view) => view.update_layout(area),
+            View::RefFilter(view) => view.update_layout(area),
             View::Help(_) => {}
         }
     }
 
-    pub fn prepare_graph_uploads(&mut self) {
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        match self {
+            View::Default | View::Help(_) => false,
+            View::List(view) => view.take_graph_width_changed(),
+            View::Detail(view) => view.take_graph_width_changed(),
+            View::UserCommand(view) => view.take_graph_width_changed(),
+            View::Refs(view) => view.take_graph_width_changed(),
+            View::RefFilter(view) => view.take_graph_width_changed(),
+        }
+    }
+
+    /// `scroll_width`: see `CommitListState::ensure_visible_graph_uploaded`.
+    pub fn prepare_graph_uploads(&mut self, scroll_width: Option<u16>) {
         match self {
             View::Default => {}
-            View::List(view) => view.prepare_graph_uploads(),
-            View::Detail(view) => view.prepare_graph_uploads(),
-            View::UserCommand(view) => view.prepare_graph_uploads(),
-            View::Refs(view) => view.prepare_graph_uploads(),
+            View::List(view) => view.prepare_graph_uploads(scroll_width),
+            View::Detail(view) => view.prepare_graph_uploads(scroll_width),
+            View::UserCommand(view) => view.prepare_graph_uploads(scroll_width),
+            View::Refs(view) => view.prepare_graph_uploads(scroll_width),
+            View::RefFilter(view) => view.prepare_graph_uploads(scroll_width),
             View::Help(_) => {}
+        }
+    }
+
+    pub fn graph_pieced(&self) -> bool {
+        match self {
+            View::Default | View::Help(_) => false,
+            View::List(view) => view.graph_pieced(),
+            View::Detail(view) => view.graph_pieced(),
+            View::UserCommand(view) => view.graph_pieced(),
+            View::Refs(view) => view.graph_pieced(),
+            View::RefFilter(view) => view.graph_pieced(),
+        }
+    }
+
+    pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
+        match self {
+            View::Default | View::Help(_) => None,
+            View::List(view) => view.take_list_scroll(),
+            View::Detail(view) => view.take_list_scroll(),
+            View::UserCommand(view) => view.take_list_scroll(),
+            View::Refs(view) => view.take_list_scroll(),
+            View::RefFilter(view) => view.take_list_scroll(),
         }
     }
 
@@ -77,6 +119,7 @@ impl<'a> View<'a> {
             View::Detail(view) => view.drain_pending_graph_uploads(),
             View::UserCommand(view) => view.drain_pending_graph_uploads(),
             View::Refs(view) => view.drain_pending_graph_uploads(),
+            View::RefFilter(view) => view.drain_pending_graph_uploads(),
             View::Help(_) => Vec::new(),
         }
     }
@@ -88,6 +131,7 @@ impl<'a> View<'a> {
             View::Detail(view) => view.graph_image_ids_sorted(),
             View::UserCommand(view) => view.graph_image_ids_sorted(),
             View::Refs(view) => view.graph_image_ids_sorted(),
+            View::RefFilter(view) => view.graph_image_ids_sorted(),
             View::Help(view) => view.graph_image_ids_sorted(),
         }
     }
@@ -97,6 +141,7 @@ impl<'a> View<'a> {
             View::Default | View::List(_) | View::Refs(_) => None,
             View::Detail(view) => Some(view.image_clear_area(area)),
             View::UserCommand(view) => Some(view.image_clear_area(area)),
+            View::RefFilter(view) => Some(view.panel_area(area)),
             View::Help(_) => Some(area),
         }
     }
@@ -152,6 +197,20 @@ impl<'a> View<'a> {
         View::Refs(Box::new(RefsView::new(commit_list_state, refs, ctx, tx)))
     }
 
+    pub fn of_ref_filter(
+        commit_list_state: CommitListState<'a>,
+        panel_state: RefFilterPanelState,
+        ctx: Rc<AppContext>,
+        tx: Sender,
+    ) -> Self {
+        View::RefFilter(Box::new(RefFilterView::new(
+            commit_list_state,
+            panel_state,
+            ctx,
+            tx,
+        )))
+    }
+
     pub fn of_help(before: View<'a>, ctx: Rc<AppContext>, tx: Sender) -> Self {
         View::Help(Box::new(HelpView::new(before, ctx, tx)))
     }
@@ -163,6 +222,7 @@ impl<'a> View<'a> {
             View::Detail(view) => view.refresh(),
             View::UserCommand(view) => view.refresh(),
             View::Refs(view) => view.refresh(),
+            View::RefFilter(view) => view.refresh(),
             View::Help(_) => {}
         }
     }
@@ -200,6 +260,8 @@ impl RefreshViewContext {
 #[derive(Debug, Clone)]
 pub struct ListRefreshViewContext {
     pub commit_hash: String,
+    /// Committer time of the selected commit, to select the nearest one when it is gone.
+    pub commit_timestamp: i64,
     pub marked_commit_hash: Option<CommitHash>,
     pub selected: usize,
     pub height: usize,
@@ -211,6 +273,7 @@ pub struct ListRefreshViewContext {
 impl From<&CommitListState<'_>> for ListRefreshViewContext {
     fn from(list_state: &CommitListState) -> Self {
         let commit_hash = list_state.selected_commit_hash().as_str().into();
+        let commit_timestamp = list_state.selected_commit_timestamp();
         let (selected, offset, height) = list_state.current_list_status();
         // If the selected commit is the top one and there is no offset, it means the list is already scrolled to the top.
         // In this case, we set scroll_to_top to true to indicate that the view should be scrolled to the top after refresh.
@@ -219,6 +282,7 @@ impl From<&CommitListState<'_>> for ListRefreshViewContext {
         let search_context = list_state.search_refresh_context();
         ListRefreshViewContext {
             commit_hash,
+            commit_timestamp,
             marked_commit_hash: list_state.marked_commit_hash().cloned(),
             selected,
             height,

@@ -6,8 +6,9 @@ use crate::{
     app::AppContext,
     event::{AppEvent, Sender, UserEvent, UserEventWithCount},
     git::CommitHash,
+    ref_filter::RefFilterChange,
     view::{ListRefreshViewContext, RefreshViewContext},
-    widget::commit_list::{CommitList, CommitListState, SearchState},
+    widget::commit_list::{CommitList, CommitListState, ListScroll, SearchState},
 };
 
 #[derive(Debug)]
@@ -165,6 +166,16 @@ impl<'a> ListView<'a> {
                 UserEvent::RefList => {
                     self.tx.send(AppEvent::OpenRefs);
                 }
+                UserEvent::RefFilter => {
+                    self.tx.send(AppEvent::OpenRefFilter);
+                }
+                UserEvent::RefFilterClear => {
+                    let list_context = ListRefreshViewContext::from(self.as_list_state());
+                    self.tx.send(AppEvent::ChangeRefFilter {
+                        context: RefreshViewContext::List { list_context },
+                        change: RefFilterChange::Clear,
+                    });
+                }
                 UserEvent::MarkToggle => {
                     self.as_mut_list_state().toggle_mark();
                 }
@@ -197,11 +208,28 @@ impl<'a> ListView<'a> {
     }
 
     pub fn update_layout(&mut self, area: Rect) {
-        self.as_mut_list_state().update_height(area.height as usize);
+        let state = self.as_mut_list_state();
+        state.update_height(area.height as usize);
+        state.update_list_width(area.width);
     }
 
-    pub fn prepare_graph_uploads(&mut self) {
-        self.as_mut_list_state().ensure_visible_graph_uploaded();
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        self.as_mut_list_state().take_graph_width_changed()
+    }
+
+    pub fn prepare_graph_uploads(&mut self, scroll_width: Option<u16>) {
+        self.as_mut_list_state()
+            .ensure_visible_graph_uploaded(scroll_width);
+    }
+
+    pub fn graph_pieced(&self) -> bool {
+        self.commit_list_state
+            .as_ref()
+            .is_some_and(CommitListState::graph_pieced)
+    }
+
+    pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
+        self.as_mut_list_state().take_pending_scroll()
     }
 }
 
@@ -293,6 +321,7 @@ impl<'a> ListView<'a> {
     pub fn reset_commit_list_with(&mut self, list_context: &ListRefreshViewContext) {
         let ListRefreshViewContext {
             commit_hash,
+            commit_timestamp,
             marked_commit_hash,
             selected,
             height,
@@ -307,7 +336,10 @@ impl<'a> ListView<'a> {
         if *scroll_to_top {
             list_state.select_first();
         } else {
-            list_state.select_commit_hash(&CommitHash::from(commit_hash.as_str()));
+            list_state.select_commit_hash_or_nearest(
+                &CommitHash::from(commit_hash.as_str()),
+                *commit_timestamp,
+            );
             list_state.restore_selected_row(*selected);
         }
         if let Some(search_context) = search_context {

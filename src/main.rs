@@ -8,6 +8,7 @@ mod git;
 mod graph;
 mod keybind;
 mod protocol;
+mod ref_filter;
 mod search;
 mod view;
 mod widget;
@@ -17,9 +18,17 @@ mod widget;
 mod mailmap_tests;
 
 #[cfg(test)]
+#[path = "tests/ref_filter.rs"]
+mod ref_filter_tests;
+
+#[cfg(test)]
+#[path = "tests/git_load.rs"]
+mod git_load_tests;
+
+#[cfg(test)]
 mod test_support;
 
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
@@ -72,6 +81,15 @@ struct Args {
     /// Primary branch to keep on the leftmost column
     #[arg(short = 'b', long, value_name = "BRANCH")]
     primary_branch: Option<String>,
+
+    /// Maximum number of graph lanes shown, 0 for no limit [default: 0]
+    #[arg(long, value_name = "N")]
+    graph_max_lanes: Option<u16>,
+
+    /// Only show the refs matching these comma-separated glob patterns, plus the primary branch.
+    /// Overrides the remembered filter for this run; '' shows all refs
+    #[arg(long, value_name = "PATTERNS", value_delimiter = ',')]
+    refs: Option<Vec<String>>,
 }
 
 impl Args {
@@ -99,7 +117,9 @@ impl From<Option<ImageProtocolType>> for protocol::ImageProtocol {
     fn from(protocol: Option<ImageProtocolType>) -> Self {
         match protocol {
             Some(ImageProtocolType::Auto) => protocol::auto_detect(),
-            Some(ImageProtocolType::Iterm) => protocol::ImageProtocol::Iterm2,
+            Some(ImageProtocolType::Iterm) => protocol::ImageProtocol::Iterm2 {
+                tmux: protocol::detect_tmux(),
+            },
             Some(ImageProtocolType::Kitty) => protocol::ImageProtocol::Kitty,
             Some(ImageProtocolType::KittyUnicode) => protocol::ImageProtocol::KittyUnicode {
                 tmux: protocol::detect_tmux(),
@@ -175,6 +195,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() -> Result<()> {
     let args = Args::parse();
     let (core_config, ui_config, graph_config, color_theme, keybind_patch) = config::load()?;
+    let ui_config = match args.graph_max_lanes {
+        Some(graph_max_lanes) => config::UiConfig {
+            list: config::UiListConfig {
+                graph_max_lanes,
+                ..ui_config.list
+            },
+            ..ui_config
+        },
+        None => ui_config,
+    };
     let keybind = keybind::KeyBind::new(keybind_patch);
 
     let max_count = args.max_count;
@@ -190,6 +220,13 @@ fn main() -> Result<()> {
         .into();
     let mailmap = core_config.git.mailmap;
     let primary_branch = args.primary_branch.filter(|s| !s.is_empty());
+    let store = ref_filter::default_store(&args.repo);
+    let (mut filter_session, store_warning) = ref_filter::FilterSession::start(
+        args.refs,
+        store,
+        core_config.option.refs.clone(),
+        primary_branch.clone(),
+    );
 
     let graph_color_set = color::GraphColorSet::new(&graph_config.color);
 
@@ -200,53 +237,73 @@ fn main() -> Result<()> {
         ui_config,
         color_theme,
         image_protocol,
+        tmux_pane_origin: Cell::new(None),
     });
 
     let ec = event::EventController::init();
     let mut refresh_view_context = None;
     let mut terminal = None;
+    let mut warnings: Vec<String> = store_warning.into_iter().collect();
 
     let ret: Result<()> = (|| loop {
-        let repository = git::Repository::load(&ctx.repository_path, order, max_count, mailmap)?;
+        let repository = filter_session.load(terminal.is_some(), &mut warnings, |filter| {
+            git::Repository::load(&ctx.repository_path, order, max_count, mailmap, filter)
+        })?;
 
         let graph = graph::calc_graph(&repository, primary_branch.as_deref());
 
         let cell_width_type = check::decide_cell_width_type(&graph, graph_width)?;
 
-        let graph_image_manager = GraphImageManager::new(
-            &graph,
-            &graph_color_set,
-            cell_width_type,
-            graph_style,
-            graph_antialias,
-            graph_image_width_mode,
-            image_protocol,
-        );
-
         if terminal.is_none() {
             terminal = Some(ratatui::init());
+            app::init_focus_reporting(image_protocol);
         }
 
-        let mut app = App::new(
-            &repository,
-            graph_image_manager,
-            &graph_color_set,
-            initial_selection,
-            ctx.clone(),
-            &ec,
-        );
-
-        match app.run(terminal.as_mut().unwrap(), refresh_view_context)? {
-            Ret::Quit => {
-                break Ok(());
-            }
-            Ret::Refresh(request) => {
-                refresh_view_context = Some(request.context);
-            }
+        if !warnings.is_empty() {
+            ec.send(event::AppEvent::NotifyWarn(warnings.join("; ")));
+            warnings.clear();
         }
+
+        // A refresh that finds the repository unchanged runs a new app on the same graph.
+        let ref_filter_change = loop {
+            let graph_image_manager = GraphImageManager::new(
+                &graph,
+                &graph_color_set,
+                cell_width_type,
+                graph_style,
+                graph_antialias,
+                graph_image_width_mode,
+                image_protocol,
+            );
+
+            let mut app = App::new(
+                &repository,
+                graph_image_manager,
+                &graph_color_set,
+                initial_selection,
+                filter_session.saved(),
+                ctx.clone(),
+                &ec,
+            );
+
+            match app.run(terminal.as_mut().unwrap(), refresh_view_context.take())? {
+                Ret::Quit => return Ok(()),
+                Ret::Refresh(request) => {
+                    refresh_view_context = Some(request.context);
+                    if request.ref_filter != app::RefFilterChange::Keep
+                        || !repository.is_unchanged()
+                    {
+                        break request.ref_filter;
+                    }
+                }
+            }
+        };
+
+        warnings.extend(filter_session.change(ref_filter_change));
     })();
 
     if terminal.is_some() {
+        app::set_focus_reporting(&image_protocol, false);
         ratatui::restore();
     }
     ret

@@ -81,6 +81,8 @@ Options:
       --no-graph-antialias        Disable antialiasing for commit graph images
   -i, --initial-selection <TYPE>  Initial selection of commit [default: latest] [possible values: latest, head]
   -b, --primary-branch <BRANCH>   Primary branch to keep on the leftmost column
+      --graph-max-lanes <N>       Maximum number of graph lanes shown, 0 for no limit [default: 0]
+      --refs <PATTERNS>           Only show the refs matching these comma-separated glob patterns, plus the primary branch
   -h, --help                      Print help
   -V, --version                   Print version
 ```

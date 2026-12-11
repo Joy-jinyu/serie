@@ -133,6 +133,7 @@ pub struct CoreOptionConfig {
     pub graph_style: Option<GraphStyle>,
     pub graph_antialias: Option<bool>,
     pub initial_selection: Option<InitialSelection>,
+    pub refs: Option<Vec<String>>,
 }
 
 #[optional(derives = [Deserialize])]
@@ -364,6 +365,24 @@ pub struct UiListConfig {
     #[garde(range(min = 0))]
     #[default = 20]
     pub name_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 1]
+    pub marker_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 9]
+    pub hash_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 12]
+    pub date_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 12]
+    pub name_min_width: u16,
+    #[garde(range(min = 1))]
+    #[default = 4]
+    pub graph_lane_bucket: u16,
+    #[garde(skip)]
+    #[default = 0]
+    pub graph_max_lanes: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -462,6 +481,7 @@ mod tests {
                     graph_style: None,
                     graph_antialias: None,
                     initial_selection: None,
+                    refs: None,
                 },
                 git: CoreGitConfig { mailmap: false },
                 search: CoreSearchConfig {
@@ -511,6 +531,12 @@ mod tests {
                     date_width: 10,
                     date_local: true,
                     name_width: 20,
+                    marker_min_width: 1,
+                    hash_min_width: 9,
+                    date_min_width: 12,
+                    name_min_width: 12,
+                    graph_lane_bucket: 4,
+                    graph_max_lanes: 0,
                 },
                 detail: UiDetailConfig {
                     height: 20,
@@ -551,6 +577,7 @@ mod tests {
             graph_style = "angular"
             graph_antialias = true
             initial_selection = "head"
+            refs = ["origin/master", "v1.*"]
             [core.git]
             mailmap = true
             [core.search]
@@ -598,6 +625,7 @@ mod tests {
                     graph_style: Some(GraphStyle::Angular),
                     graph_antialias: Some(true),
                     initial_selection: Some(InitialSelection::Head),
+                    refs: Some(vec!["origin/master".into(), "v1.*".into()]),
                 },
                 git: CoreGitConfig { mailmap: true },
                 search: CoreSearchConfig {
@@ -672,6 +700,12 @@ mod tests {
                     date_width: 20,
                     date_local: false,
                     name_width: 30,
+                    marker_min_width: 1,
+                    hash_min_width: 9,
+                    date_min_width: 12,
+                    name_min_width: 12,
+                    graph_lane_bucket: 4,
+                    graph_max_lanes: 0,
                 },
                 detail: UiDetailConfig {
                     height: 30,
@@ -713,6 +747,7 @@ mod tests {
                     graph_style: None,
                     graph_antialias: None,
                     initial_selection: None,
+                    refs: None,
                 },
                 git: CoreGitConfig { mailmap: false },
                 search: CoreSearchConfig {
@@ -762,6 +797,12 @@ mod tests {
                     date_width: 10,
                     date_local: true,
                     name_width: 20,
+                    marker_min_width: 1,
+                    hash_min_width: 9,
+                    date_min_width: 12,
+                    name_min_width: 12,
+                    graph_lane_bucket: 4,
+                    graph_max_lanes: 0,
                 },
                 detail: UiDetailConfig {
                     height: 20,

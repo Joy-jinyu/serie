@@ -13,12 +13,13 @@ use serde::{
     Deserialize,
 };
 
-use crate::view::RefreshViewContext;
+use crate::{ref_filter::RefFilterChange, view::RefreshViewContext};
 
 #[derive(Debug)]
 pub enum AppEvent {
     Key(KeyEvent),
     Resize(usize, usize),
+    FocusGained,
     Quit,
     OpenDetail,
     CloseDetail,
@@ -26,6 +27,8 @@ pub enum AppEvent {
     CloseUserCommand,
     OpenRefs,
     CloseRefs,
+    OpenRefFilter,
+    CloseRefFilter,
     OpenHelp,
     CloseHelp,
     SelectNewerCommit,
@@ -36,6 +39,10 @@ pub enum AppEvent {
         value: String,
     },
     Refresh(RefreshViewContext),
+    ChangeRefFilter {
+        context: RefreshViewContext,
+        change: RefFilterChange,
+    },
     ClearStatusLine,
     UpdateStatusInput {
         message: String,
@@ -51,7 +58,6 @@ pub enum AppEvent {
     #[expect(dead_code)]
     NotifyInfo(String),
     NotifySuccess(String),
-    #[expect(dead_code)]
     NotifyWarn(String),
     NotifyError(String),
 }
@@ -131,6 +137,9 @@ impl EventController {
                         ratatui::crossterm::event::Event::Resize(w, h) => {
                             tx.send(AppEvent::Resize(w as usize, h as usize));
                         }
+                        ratatui::crossterm::event::Event::FocusGained => {
+                            tx.send(AppEvent::FocusGained);
+                        }
                         _ => {}
                     },
                     Err(e) => {
@@ -195,6 +204,27 @@ impl EventController {
     pub fn recv(&self) -> AppEvent {
         self.rx.recv()
     }
+
+    /// `None` when no event comes within `timeout`.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<AppEvent> {
+        self.rx.rx.recv_timeout(timeout).ok()
+    }
+
+    /// A controller without the terminal input thread; the test sends the events.
+    #[cfg(test)]
+    pub fn without_input() -> Self {
+        let (tx, rx) = mpsc::channel();
+        EventController {
+            tx: Sender { tx },
+            rx: Receiver { rx },
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<AppEvent> {
+        self.rx.rx.try_recv().ok()
+    }
 }
 
 // The event triggered by user's key input
@@ -236,6 +266,12 @@ pub enum UserEvent {
     Refresh,
     ShortCopy,
     FullCopy,
+    RefFilter,
+    RefFilterClear,
+    RefFilterCheck,
+    RefFilterTagsToggle,
+    RefFilterUp,
+    RefFilterDown,
     Unknown,
 }
 
@@ -301,6 +337,12 @@ impl<'de> Deserialize<'de> for UserEvent {
                         "refresh" => Ok(UserEvent::Refresh),
                         "short_copy" => Ok(UserEvent::ShortCopy),
                         "full_copy" => Ok(UserEvent::FullCopy),
+                        "ref_filter" => Ok(UserEvent::RefFilter),
+                        "ref_filter_clear" => Ok(UserEvent::RefFilterClear),
+                        "ref_filter_check" => Ok(UserEvent::RefFilterCheck),
+                        "ref_filter_tags_toggle" => Ok(UserEvent::RefFilterTagsToggle),
+                        "ref_filter_up" => Ok(UserEvent::RefFilterUp),
+                        "ref_filter_down" => Ok(UserEvent::RefFilterDown),
                         _ => {
                             let msg = format!("Unknown user event: {value}");
                             Err(de::Error::custom(msg))
@@ -329,6 +371,17 @@ fn parse_user_command_number(s: &str) -> Option<usize> {
 }
 
 impl UserEvent {
+    /// Events bound only inside the ref filter panel, see [`crate::keybind::KeyScope`].
+    pub fn is_ref_filter_panel_only(&self) -> bool {
+        matches!(
+            self,
+            UserEvent::RefFilterCheck
+                | UserEvent::RefFilterTagsToggle
+                | UserEvent::RefFilterUp
+                | UserEvent::RefFilterDown
+        )
+    }
+
     pub fn is_countable(&self) -> bool {
         matches!(
             self,

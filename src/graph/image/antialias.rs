@@ -132,8 +132,9 @@ fn rounded_corner_contains(p: Point, edge_type: EdgeType, params: &ImageParams) 
     (radius - half_width).max(0.0) <= distance && distance <= radius + half_width
 }
 
+/// `commit` is `(cell, color lane)`, or `None` when the commit circle is outside the window.
 pub fn render(
-    commit_pos_x: usize,
+    commit: Option<(usize, usize)>,
     cell_count: usize,
     edges: &[Edge],
     params: &ImageParams,
@@ -151,18 +152,20 @@ pub fn render(
         background,
     );
     let masks = pixels.antialias.as_mut().unwrap();
-    let offset = (commit_pos_x * params.width as usize) as i32;
-    image.paint(&masks.circle, offset, params.edge_color(commit_pos_x));
-    if params.circle_edge_color[3] != 0 {
-        image.paint(&masks.circle_edge, offset, params.circle_edge_color);
+    if let Some((commit_cell, commit_color_lane)) = commit {
+        let offset = (commit_cell * params.width as usize) as i32;
+        image.paint(&masks.circle, offset, params.edge_color(commit_color_lane));
+        if params.circle_edge_color[3] != 0 {
+            image.paint(&masks.circle_edge, offset, params.circle_edge_color);
+        }
     }
     for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
         for edge in lane_edges {
             if style != GraphStyle::Rounded && !edge.edge_type.is_vertically_related() {
                 continue;
             }
-            let offset = (edge.pos_x * params.width as usize) as i32;
-            let color = params.edge_color(edge.associated_line_pos_x);
+            let offset = (usize::from(edge.pos_x) * params.width as usize) as i32;
+            let color = params.edge_color(usize::from(edge.associated_line_pos_x));
             match edge.edge_type {
                 EdgeType::RightTop => image.paint(&masks.corners[0], offset, color),
                 EdgeType::LeftTop => image.paint(&masks.corners[1], offset, color),
@@ -185,12 +188,13 @@ pub fn render(
         }
         if style != GraphStyle::Rounded {
             for (side, corner) in edge_connections(lane_edges) {
-                let offset = (side.pos_x.min(corner.pos_x) * params.width as usize) as i32;
+                let offset = (usize::from(side.pos_x).min(usize::from(corner.pos_x))
+                    * params.width as usize) as i32;
                 let coverage = masks.connection_coverage(side, corner, params, style);
                 image.paint(
                     coverage,
                     offset,
-                    params.edge_color(corner.associated_line_pos_x),
+                    params.edge_color(usize::from(corner.associated_line_pos_x)),
                 );
             }
         }

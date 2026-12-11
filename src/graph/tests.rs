@@ -1,3 +1,5 @@
+mod column;
+mod fingerprint;
 mod snapshot;
 
 use jiff::{civil::date, ToSpan};
@@ -1792,7 +1794,8 @@ fn orphan_003() -> TestResult {
     git.commit("Root 3", "2024-01-03");
 
     // Every row has the same empty edge list, but its commit is in a different column.
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository =
+        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true, None)?;
     let graph = graph::calc_graph(&repository, None);
     assert!(graph.edges.iter().all(Vec::is_empty));
     assert_eq!(
@@ -2022,7 +2025,8 @@ fn complex_002() -> TestResult {
         }
     }
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository =
+        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true, None)?;
     let graph = graph::calc_graph(&repository, None);
     let mut connections: FxHashMap<(graph::EdgeType, usize), FxHashSet<(usize, usize)>> =
         FxHashMap::default();
@@ -2041,9 +2045,15 @@ fn complex_002() -> TestResult {
                 })
                 .unwrap();
             connections
-                .entry((corner.edge_type, side.pos_x.abs_diff(corner.pos_x)))
+                .entry((
+                    corner.edge_type,
+                    usize::from(side.pos_x).abs_diff(usize::from(corner.pos_x)),
+                ))
                 .or_default()
-                .insert((side.pos_x.min(corner.pos_x), corner.associated_line_pos_x));
+                .insert((
+                    usize::from(side.pos_x).min(usize::from(corner.pos_x)),
+                    usize::from(corner.associated_line_pos_x),
+                ));
         }
     }
     for corner_type in [
@@ -2357,7 +2367,7 @@ fn primary_branch_001() -> TestResult {
     assert_graph_snapshots(repo_path, options);
 
     let normal_repository =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true, None)?;
     let normal_graph = graph::calc_graph(&normal_repository, None);
     let normal_feature_tip = normal_graph
         .commits
@@ -2370,7 +2380,7 @@ fn primary_branch_001() -> TestResult {
     );
 
     for sort in [git::SortCommit::Chronological, git::SortCommit::Topological] {
-        let repository = git::Repository::load(repo_path, sort, None, true)?;
+        let repository = git::Repository::load(repo_path, sort, None, true, None)?;
         let graph = graph::calc_graph(&repository, Some("master"));
 
         assert_eq!(graph.warning, None);
@@ -2490,7 +2500,8 @@ fn primary_branch_merge_back() -> TestResult {
     git.commit("feat3", "2024-01-08");
     git.checkout("master");
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository =
+        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true, None)?;
     let graph = graph::calc_graph(&repository, Some("master"));
 
     let m4 = graph.commits.iter().find(|c| c.subject == "004").unwrap();
@@ -2535,7 +2546,8 @@ fn primary_branch_fallback_unresolved_or_none() -> TestResult {
     git.checkout("master");
     git.commit("003", "2024-01-03");
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository =
+        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true, None)?;
 
     let graph_none = graph::calc_graph(&repository, None);
     let graph_unknown = graph::calc_graph(&repository, Some("nonexistent_branch"));
@@ -2570,8 +2582,13 @@ fn primary_branch_max_count() -> TestResult {
 
     // Case 1: max_count = 2 (only feat3 and feat2 loaded, primary branch master tip is excluded)
     // Must return warning and fall back to the normal graph layout.
-    let repo_truncated =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, Some(2), true)?;
+    let repo_truncated = git::Repository::load(
+        repo_path,
+        git::SortCommit::Chronological,
+        Some(2),
+        true,
+        None,
+    )?;
     let graph_truncated = graph::calc_graph(&repo_truncated, Some("master"));
     let graph_normal = graph::calc_graph(&repo_truncated, None);
     assert_eq!(graph_truncated.commit_pos_map, graph_normal.commit_pos_map);
@@ -2582,8 +2599,13 @@ fn primary_branch_max_count() -> TestResult {
 
     // Case 2: max_count = 5 (all commits loaded, primary branch master tip is visible)
     // Feature commits must be on pos_x = 1, and master commits on pos_x = 0.
-    let repo_full =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, Some(5), true)?;
+    let repo_full = git::Repository::load(
+        repo_path,
+        git::SortCommit::Chronological,
+        Some(5),
+        true,
+        None,
+    )?;
     let graph_full = graph::calc_graph(&repo_full, Some("master"));
     let feat3_full = graph_full
         .commits
@@ -2600,8 +2622,13 @@ fn primary_branch_max_count() -> TestResult {
 
     // Case 3: max_count = 4 (feat3, feat2, feat1, 002 loaded; master tip 002 is included, older 001 truncated)
     // Pinning the visible part of the spine to column 0.
-    let repo_part =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, Some(4), true)?;
+    let repo_part = git::Repository::load(
+        repo_path,
+        git::SortCommit::Chronological,
+        Some(4),
+        true,
+        None,
+    )?;
     let graph_part = graph::calc_graph(&repo_part, Some("master"));
     let feat3_part = graph_part
         .commits

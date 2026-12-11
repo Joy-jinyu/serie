@@ -12,7 +12,7 @@ use crate::{
     git::Ref,
     view::{ListRefreshViewContext, RefreshViewContext, RefsRefreshViewContext},
     widget::{
-        commit_list::{CommitList, CommitListState},
+        commit_list::{CommitList, CommitListState, ListScroll},
         ref_list::{RefList, RefListState},
     },
 };
@@ -33,24 +33,51 @@ impl<'a> RefsView<'a> {
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> RefsView<'a> {
+        let ref_list_state = RefListState::new(refs);
         RefsView {
             commit_list_state: Some(commit_list_state),
-            ref_list_state: RefListState::new(refs),
+            ref_list_state,
             ctx,
             tx,
         }
     }
 
-    pub fn handle_event(&mut self, event_with_count: UserEventWithCount, _: KeyEvent) {
+    pub fn handle_event(&mut self, event_with_count: UserEventWithCount, key: KeyEvent) {
         let event = event_with_count.event;
         let count = event_with_count.count;
+
+        if self.ref_list_state.is_search_editing() {
+            // Every key but Enter and Esc edits the query, including the refs list keys.
+            match event {
+                UserEvent::Confirm => {
+                    self.ref_list_state.apply_search();
+                    self.update_search_result();
+                }
+                UserEvent::Cancel => {
+                    self.cancel_search();
+                }
+                _ => {
+                    self.ref_list_state.handle_search_input(key);
+                    self.update_commit_list_selected();
+                    self.update_search_status();
+                }
+            }
+            return;
+        }
 
         match event {
             UserEvent::Quit => {
                 self.tx.send(AppEvent::Quit);
             }
+            UserEvent::Cancel if self.ref_list_state.is_search_active() => {
+                self.cancel_search();
+            }
             UserEvent::Cancel | UserEvent::Close | UserEvent::RefList => {
                 self.tx.send(AppEvent::CloseRefs);
+            }
+            UserEvent::Search => {
+                self.ref_list_state.start_search();
+                self.update_search_status();
             }
             UserEvent::NavigateDown | UserEvent::SelectDown => {
                 for _ in 0..count {
@@ -105,12 +132,34 @@ impl<'a> RefsView<'a> {
 
     pub fn update_layout(&mut self, area: Rect) {
         let [list_area, _] = self.split_areas(area);
-        self.as_mut_list_state()
-            .update_height(list_area.height as usize);
+        let state = self.as_mut_list_state();
+        state.update_height(list_area.height as usize);
+        state.update_list_width(list_area.width);
+        // The split depends on the graph width, so settle it within this frame.
+        let [settled_area, _] = self.split_areas(area);
+        if settled_area.width != list_area.width {
+            self.as_mut_list_state()
+                .update_list_width(settled_area.width);
+        }
     }
 
-    pub fn prepare_graph_uploads(&mut self) {
-        self.as_mut_list_state().ensure_visible_graph_uploaded();
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        self.as_mut_list_state().take_graph_width_changed()
+    }
+
+    pub fn prepare_graph_uploads(&mut self, scroll_width: Option<u16>) {
+        self.as_mut_list_state()
+            .ensure_visible_graph_uploaded(scroll_width);
+    }
+
+    pub fn graph_pieced(&self) -> bool {
+        self.commit_list_state
+            .as_ref()
+            .is_some_and(CommitListState::graph_pieced)
+    }
+
+    pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
+        self.as_mut_list_state().take_pending_scroll()
     }
 }
 
@@ -160,7 +209,48 @@ impl<'a> RefsView<'a> {
         self.tx.send(AppEvent::CopyToClipboard { name, value });
     }
 
+    fn cancel_search(&mut self) {
+        self.ref_list_state.cancel_search();
+        self.update_commit_list_selected();
+        self.tx.send(AppEvent::ClearStatusLine);
+    }
+
+    fn update_search_status(&self) {
+        let state = &self.ref_list_state;
+        self.tx.send(AppEvent::UpdateStatusInput {
+            message: state.search_query_string(),
+            cursor_byte_index: state.search_query_cursor_byte_index(),
+            metadata: if state.search_query().is_empty() {
+                String::new()
+            } else {
+                match_count_text(state.search_match_count())
+            },
+        });
+    }
+
+    fn update_search_result(&self) {
+        let state = &self.ref_list_state;
+        if !state.is_search_active() {
+            self.tx.send(AppEvent::ClearStatusLine);
+            return;
+        }
+        let count = state.search_match_count();
+        self.tx.send(AppEvent::UpdateSearchResult {
+            message: format!(
+                "{} (query: \"{}\")",
+                match_count_text(count),
+                state.search_query()
+            ),
+            options: String::new(),
+            matched: count > 0,
+        });
+    }
+
     pub fn refresh(&self) {
+        self.tx.send(AppEvent::Refresh(self.refresh_context()));
+    }
+
+    fn refresh_context(&self) -> RefreshViewContext {
         let list_state = self.as_list_state();
         let list_context = ListRefreshViewContext::from(list_state);
         let (tree_selected, tree_opened) = self.ref_list_state.current_tree_status();
@@ -168,11 +258,10 @@ impl<'a> RefsView<'a> {
             selected: tree_selected,
             opened: tree_opened,
         };
-        let context = RefreshViewContext::Refs {
+        RefreshViewContext::Refs {
             list_context,
             refs_context,
-        };
-        self.tx.send(AppEvent::Refresh(context));
+        }
     }
 
     pub fn reset_refs_with(&mut self, refs_context: RefsRefreshViewContext) {
@@ -183,4 +272,9 @@ impl<'a> RefsView<'a> {
         self.update_commit_list_selected();
         self.as_mut_list_state().restore_selected_row(selected_row);
     }
+}
+
+fn match_count_text(count: usize) -> String {
+    let unit = if count == 1 { "ref" } else { "refs" };
+    format!("{count} matching {unit}")
 }

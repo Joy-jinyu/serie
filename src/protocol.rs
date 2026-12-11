@@ -1,7 +1,9 @@
 use std::{
+    borrow::Cow,
     env,
     io::{self, Write},
     num::NonZeroU16,
+    process::{Command, Stdio},
 };
 
 use base64::Engine;
@@ -20,7 +22,9 @@ pub fn auto_detect() -> ImageProtocol {
             ImageProtocol::Kitty
         }
     } else {
-        ImageProtocol::Iterm2
+        ImageProtocol::Iterm2 {
+            tmux: detect_tmux(),
+        }
     }
 }
 
@@ -42,7 +46,7 @@ pub fn detect_tmux() -> bool {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ImageProtocol {
-    Iterm2,
+    Iterm2 { tmux: bool },
     Kitty,
     KittyUnicode { tmux: bool },
 }
@@ -52,11 +56,23 @@ pub struct PreparedImageCell {
     symbol: String,
     style: Style,
     diff_option: CellDiffOption,
+    tmux_passthrough: bool,
+    /// Written after the symbol, outside any tmux passthrough.
+    after: &'static str,
 }
 
 impl PreparedImageCell {
-    pub fn symbol(&self) -> &str {
-        &self.symbol
+    /// `x` and `y` are the 0-based cell position in the terminal (the tmux pane).
+    /// `tmux_pane_origin` comes from `ImageProtocol::tmux_pane_origin`.
+    pub fn symbol_at(&self, x: u16, y: u16, tmux_pane_origin: Option<(u16, u16)>) -> Cow<'_, str> {
+        if self.tmux_passthrough {
+            let wrapped = iterm2_tmux_passthrough(&self.symbol, x, y, tmux_pane_origin);
+            Cow::Owned(wrapped + self.after)
+        } else if self.after.is_empty() {
+            Cow::Borrowed(&self.symbol)
+        } else {
+            Cow::Owned(format!("{}{}", self.symbol, self.after))
+        }
     }
 
     pub fn style(&self) -> Style {
@@ -72,11 +88,18 @@ impl PreparedImageCell {
 pub struct PreparedImage {
     cells: Vec<PreparedImageCell>,
     upload_data: Option<String>,
+    rows: usize,
 }
 
 impl PreparedImage {
+    /// The cells of the top row. The first one carries the image; the rest are skipped.
     pub fn cells(&self) -> &[PreparedImageCell] {
         &self.cells
+    }
+
+    /// Terminal rows the image covers. Cells below the top row are skipped too.
+    pub fn rows(&self) -> usize {
+        self.rows
     }
 
     pub fn take_upload_data(&mut self) -> Option<String> {
@@ -86,37 +109,59 @@ impl PreparedImage {
 
 impl ImageProtocol {
     pub fn prepare_image(&self, bytes: &[u8], cell_width: usize, image_id: u32) -> PreparedImage {
+        let tmux_passthrough = matches!(self, ImageProtocol::Iterm2 { tmux: true });
         let symbol = match self {
-            ImageProtocol::Iterm2 => iterm2_encode(bytes, cell_width, 1),
+            ImageProtocol::Iterm2 { tmux: false } => iterm2_encode(bytes, cell_width, 1),
+            // The passthrough wrapper is added at render time, when the cell position is known.
+            ImageProtocol::Iterm2 { tmux: true } => {
+                iterm2_encode(bytes, cell_width, 1).replace('\x1b', "\x1b\x1b")
+            }
             ImageProtocol::Kitty => kitty_encode(bytes, cell_width, 1),
             ImageProtocol::KittyUnicode { tmux } => {
                 return kitty_unicode_prepare(bytes, cell_width, image_id, *tmux);
             }
         };
-        let mut cells = Vec::with_capacity(cell_width);
-        cells.push(PreparedImageCell {
-            symbol,
-            style: Style::default(),
-            // The escape sequence occupies one buffer cell. Covered cells are skipped below,
-            // so its string width must not make diffing jump past the image or into another row.
-            diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
-        });
-        for _ in 1..cell_width {
-            cells.push(PreparedImageCell {
-                symbol: String::new(),
-                style: Style::default(),
-                diff_option: CellDiffOption::Skip,
-            });
-        }
-        PreparedImage {
-            cells,
-            upload_data: None,
+        image_cells(symbol, "", cell_width, 1, tmux_passthrough)
+    }
+
+    /// Whether one image may cover several rows. Then a graph column is drawn as one image,
+    /// which the terminal handles much faster than an image per row.
+    pub fn draws_tall_images(&self) -> bool {
+        matches!(self, ImageProtocol::Iterm2 { .. })
+    }
+
+    /// An image `cell_width` cells wide and `rows` rows tall, for `draws_tall_images`.
+    pub fn prepare_tall_image(
+        &self,
+        bytes: &[u8],
+        cell_width: usize,
+        rows: usize,
+    ) -> PreparedImage {
+        let encoded = iterm2_encode(bytes, cell_width, rows);
+        // The terminal moves the cursor past the image, but the buffer diff expects it one cell
+        // right of the image's first cell. Inside tmux the passthrough leaves the pane cursor on
+        // that cell, so moving one cell right is enough; without tmux it is saved and restored.
+        match self {
+            ImageProtocol::Iterm2 { tmux: true } => image_cells(
+                encoded.replace('\x1b', "\x1b\x1b"),
+                "\x1b[C",
+                cell_width,
+                rows,
+                true,
+            ),
+            _ => image_cells(
+                format!("\x1b7{encoded}"),
+                "\x1b8\x1b[C",
+                cell_width,
+                rows,
+                false,
+            ),
         }
     }
 
     pub fn clear_line(&self, y: u16) {
         match self {
-            ImageProtocol::Iterm2 => {}
+            ImageProtocol::Iterm2 { .. } => {}
             ImageProtocol::Kitty => kitty_clear_line(y),
             ImageProtocol::KittyUnicode { .. } => {}
         }
@@ -124,7 +169,7 @@ impl ImageProtocol {
 
     pub fn clear(&self) {
         match self {
-            ImageProtocol::Iterm2 => {}
+            ImageProtocol::Iterm2 { .. } => {}
             ImageProtocol::Kitty => kitty_clear(),
             ImageProtocol::KittyUnicode { .. } => {}
         }
@@ -132,10 +177,139 @@ impl ImageProtocol {
 
     pub fn delete_images(&self, image_ids: &[u32]) -> Result<(), std::io::Error> {
         match self {
-            ImageProtocol::Iterm2 | ImageProtocol::Kitty => Ok(()),
+            ImageProtocol::Iterm2 { .. } | ImageProtocol::Kitty => Ok(()),
             ImageProtocol::KittyUnicode { tmux } => kitty_unicode_delete_images(image_ids, *tmux),
         }
     }
+
+    /// tmux redraws a pane from its own text grid, which erases iTerm2 images passed through to
+    /// the outer terminal. Focus-in is reported when the pane is shown again, so the app can redraw.
+    pub fn redraw_on_focus_gained(&self) -> bool {
+        matches!(self, ImageProtocol::Iterm2 { tmux: true })
+    }
+
+    /// Where the pane is and whether scrolling it moves the images.
+    /// Query again whenever the pane may have moved (start, resize, focus gained).
+    pub fn pane_info(&self) -> PaneInfo {
+        let enabled = env::var("SERIE_SCROLL_REGION").map_or(true, |v| v != "0");
+        match self {
+            ImageProtocol::Iterm2 { tmux: true } => {
+                let pane = query_tmux_pane();
+                PaneInfo {
+                    tmux_pane_origin: pane.map(|p| p.origin),
+                    scroll_moves_images: enabled && pane.is_some_and(|p| p.scroll_moves_images),
+                }
+            }
+            ImageProtocol::Iterm2 { tmux: false } => PaneInfo {
+                tmux_pane_origin: None,
+                scroll_moves_images: enabled && is_iterm2(),
+            },
+            _ => PaneInfo::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PaneInfo {
+    /// The top-left cell of the tmux pane in the outer terminal, 0-based.
+    pub tmux_pane_origin: Option<(u16, u16)>,
+    /// iTerm2 keeps images in the cells, so scrolling a region moves them with the text
+    /// (`VT100Grid scrollRect:downBy:`). tmux passes the scroll on instead of redrawing the
+    /// region only for a full-width pane or a terminal with left and right margins, and only when
+    /// the window fits the client (`tty_cmd_scrollup` in tmux's tty.c). A redrawn region would
+    /// lose the images. `SERIE_SCROLL_REGION=0` turns it off.
+    pub scroll_moves_images: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TmuxPane {
+    origin: (u16, u16),
+    scroll_moves_images: bool,
+}
+
+fn is_iterm2() -> bool {
+    env::var("TERM_PROGRAM").is_ok_and(|v| v == "iTerm.app")
+        || env::var("LC_TERMINAL").is_ok_and(|v| v == "iTerm2")
+}
+
+// tmux writes passthrough data to the outer terminal immediately, wherever its cursor happens
+// to be, and before any pending text of the same output. So each image moves the outer cursor
+// to its own cell first.
+fn iterm2_tmux_passthrough(
+    escaped_seq: &str,
+    x: u16,
+    y: u16,
+    tmux_pane_origin: Option<(u16, u16)>,
+) -> String {
+    match tmux_pane_origin {
+        Some((left, top)) => format!(
+            "\x1bPtmux;\x1b\x1b[{};{}H{escaped_seq}\x1b\\",
+            top + y + 1,
+            left + x + 1
+        ),
+        None => format!("\x1bPtmux;{escaped_seq}\x1b\\"),
+    }
+}
+
+fn query_tmux_pane() -> Option<TmuxPane> {
+    let pane = env::var("TMUX_PANE").ok()?;
+    let output = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &pane,
+            "#{pane_left},#{pane_top},#{window_offset_x},#{window_offset_y},#{status},#{status-position},#{pane_width},#{client_width},#{window_bigger},#{client_termtype},#{client_termfeatures}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_tmux_pane(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+// Same offsets as tmux uses for its own output: pane position, minus the window offset when the
+// window is larger than the client, plus the status lines when the status bar is at the top.
+fn parse_tmux_pane(s: &str) -> Option<TmuxPane> {
+    // The features come last: they are separated by commas too.
+    let fields: Vec<&str> = s.trim_end().splitn(11, ',').collect();
+    let [left, top, offset_x, offset_y, status, status_position, ref rest @ ..] = fields[..] else {
+        return None;
+    };
+    let number = |v: &str| -> Option<u16> {
+        if v.is_empty() {
+            Some(0)
+        } else {
+            v.parse().ok()
+        }
+    };
+    let status_lines = match status {
+        "off" => 0,
+        "on" => 1,
+        n => n.parse().ok()?,
+    };
+    let status_top = if status_position == "top" {
+        status_lines
+    } else {
+        0
+    };
+    let origin_left = number(left)?.saturating_sub(number(offset_x)?);
+    let origin_top = (number(top)? + status_top).saturating_sub(number(offset_y)?);
+    let scroll_moves_images = match *rest {
+        [pane_width, client_width, bigger, termtype, features] => {
+            let full_width = number(left)? == 0 && number(pane_width)? >= number(client_width)?;
+            let margins = features.split(',').any(|f| f == "margins");
+            termtype.starts_with("iTerm2") && bigger != "1" && (full_width || margins)
+        }
+        _ => false,
+    };
+    Some(TmuxPane {
+        origin: (origin_left, origin_top),
+        scroll_moves_images,
+    })
 }
 
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
@@ -443,6 +617,39 @@ fn to_base64_str(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+fn image_cells(
+    symbol: String,
+    after: &'static str,
+    cell_width: usize,
+    rows: usize,
+    tmux_passthrough: bool,
+) -> PreparedImage {
+    let mut cells = Vec::with_capacity(cell_width);
+    cells.push(PreparedImageCell {
+        symbol,
+        style: Style::default(),
+        // The escape sequence occupies one buffer cell. Covered cells are skipped below,
+        // so its string width must not make diffing jump past the image or into another row.
+        diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
+        tmux_passthrough,
+        after,
+    });
+    for _ in 1..cell_width {
+        cells.push(PreparedImageCell {
+            symbol: String::new(),
+            style: Style::default(),
+            diff_option: CellDiffOption::Skip,
+            tmux_passthrough: false,
+            after: "",
+        });
+    }
+    PreparedImage {
+        cells,
+        upload_data: None,
+        rows,
+    }
+}
+
 // https://iterm2.com/documentation-images.html
 fn iterm2_encode(bytes: &[u8], cell_width: usize, cell_height: usize) -> String {
     format!(
@@ -511,12 +718,15 @@ fn kitty_unicode_prepare(
             symbol,
             style: Style::default().fg(foreground),
             diff_option: CellDiffOption::ForcedWidth(NonZeroU16::MIN),
+            tmux_passthrough: false,
+            after: "",
         });
     }
 
     PreparedImage {
         cells,
         upload_data: Some(upload_symbol),
+        rows: 1,
     }
 }
 
@@ -599,5 +809,85 @@ fn passthrough_escapes(tmux: bool) -> (&'static str, &'static str, &'static str)
         ("\x1bPtmux;", "\x1b\x1b", "\x1b\\")
     } else {
         ("", "\x1b", "")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_tmux_pane_origin() {
+        let origin = |s: &str| parse_tmux_pane(s).map(|p| p.origin);
+        assert_eq!(origin("0,0,,,on,bottom\n"), Some((0, 0)));
+        assert_eq!(origin("81,12,,,on,bottom\n"), Some((81, 12)));
+        assert_eq!(origin("81,12,,,on,top\n"), Some((81, 13)));
+        assert_eq!(origin("81,12,,,2,top\n"), Some((81, 14)));
+        assert_eq!(origin("81,12,,,off,top\n"), Some((81, 12)));
+        assert_eq!(origin("81,12,10,5,on,top\n"), Some((71, 8)));
+        assert_eq!(origin(""), None);
+        assert_eq!(origin("a,0,,,on,bottom"), None);
+    }
+
+    #[test]
+    fn test_tmux_passes_scrolling_on_only_when_it_keeps_the_images() {
+        let scrolls = |s: &str| parse_tmux_pane(s).unwrap().scroll_moves_images;
+        let pane = |left: u16, width: u16, bigger: &str, termtype: &str, features: &str| {
+            format!("{left},0,,,on,bottom,{width},214,{bigger},{termtype},{features}\n")
+        };
+        let iterm = "iTerm2 3.5.14";
+        let margins = "256,bpaste,focus,margins,mouse,sync";
+        let no_margins = "256,bpaste,focus,mouse,sync";
+        // A full-width pane scrolls without margins; a split pane needs them.
+        assert!(scrolls(&pane(0, 214, "0", iterm, no_margins)));
+        assert!(!scrolls(&pane(107, 107, "0", iterm, no_margins)));
+        assert!(scrolls(&pane(107, 107, "0", iterm, margins)));
+        // A window larger than the client is redrawn, and only iTerm2 keeps images in cells.
+        assert!(!scrolls(&pane(0, 214, "1", iterm, margins)));
+        assert!(!scrolls(&pane(0, 214, "0", "WezTerm 20240203", margins)));
+        // An older tmux without these fields.
+        assert!(!scrolls("0,0,,,on,bottom\n"));
+    }
+
+    #[test]
+    fn test_iterm2_tmux_symbol_positions_outer_cursor() {
+        let bytes = [1, 2, 3];
+        let plain = ImageProtocol::Iterm2 { tmux: false }.prepare_image(&bytes, 2, 1);
+        let wrapped = ImageProtocol::Iterm2 { tmux: true }.prepare_image(&bytes, 2, 1);
+        let plain_seq = plain.cells()[0].symbol_at(3, 4, Some((10, 2))).into_owned();
+        let escaped_seq = plain_seq.replace('\x1b', "\x1b\x1b");
+
+        assert_eq!(
+            wrapped.cells()[0].symbol_at(3, 4, Some((10, 2))),
+            format!("\x1bPtmux;\x1b\x1b[7;14H{escaped_seq}\x1b\\")
+        );
+        assert_eq!(
+            wrapped.cells()[0].symbol_at(3, 4, None),
+            format!("\x1bPtmux;{escaped_seq}\x1b\\")
+        );
+        assert_eq!(wrapped.cells()[1].symbol_at(4, 4, Some((10, 2))), "");
+    }
+
+    #[test]
+    fn test_tall_image_leaves_the_cursor_one_cell_right_of_its_first_cell() {
+        let bytes = [1, 2, 3];
+        let seq = iterm2_encode(&bytes, 3, 5);
+
+        // Without tmux the terminal would leave the cursor below the image: restore it.
+        let plain = ImageProtocol::Iterm2 { tmux: false }.prepare_tall_image(&bytes, 3, 5);
+        assert_eq!(
+            plain.cells()[0].symbol_at(3, 4, None),
+            format!("\x1b7{seq}\x1b8\x1b[C")
+        );
+        // Inside tmux the passthrough does not move the pane cursor; step past the first cell.
+        let wrapped = ImageProtocol::Iterm2 { tmux: true }.prepare_tall_image(&bytes, 3, 5);
+        let escaped_seq = seq.replace('\x1b', "\x1b\x1b");
+        assert_eq!(
+            wrapped.cells()[0].symbol_at(3, 4, Some((10, 2))),
+            format!("\x1bPtmux;\x1b\x1b[7;14H{escaped_seq}\x1b\\\x1b[C")
+        );
+        assert_eq!(plain.rows(), 5);
+        assert_eq!(plain.cells().len(), 3);
+        assert!(seq.contains(";width=3;height=5;"));
     }
 }

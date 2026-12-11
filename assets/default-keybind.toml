@@ -35,6 +35,15 @@ fuzzy_toggle = ["ctrl-x"]
 mark_toggle = ["m"]
 refresh = ["shift-r"]
 
+ref_filter = ["b"]
+ref_filter_clear = ["shift-b"]
+
+# ref filter panel only; every other key there but confirm, cancel and force_quit is typed
+ref_filter_check = ["space"]
+ref_filter_tags_toggle = ["ctrl-t"]
+ref_filter_up = ["up", "ctrl-p"]
+ref_filter_down = ["down", "ctrl-n"]
+
 user_command_1 = ["d"]
 
 # copy part of information, ex: copy the short commit hash not all

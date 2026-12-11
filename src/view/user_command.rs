@@ -14,7 +14,7 @@ use crate::{
     git::{Commit, CommitHash, Ref, Repository},
     view::{ListRefreshViewContext, RefreshViewContext, UserCommandRefreshViewContext},
     widget::{
-        commit_list::{CommitList, CommitListState},
+        commit_list::{CommitList, CommitListState, ListScroll},
         commit_user_command::{CommitUserCommand, CommitUserCommandState},
     },
 };
@@ -152,12 +152,28 @@ impl<'a> UserCommandView<'a> {
 
     pub fn update_layout(&mut self, area: Rect) {
         let [list_area, _] = self.split_areas(area);
-        self.as_mut_list_state()
-            .update_height(list_area.height as usize);
+        let state = self.as_mut_list_state();
+        state.update_height(list_area.height as usize);
+        state.update_list_width(list_area.width);
     }
 
-    pub fn prepare_graph_uploads(&mut self) {
-        self.as_mut_list_state().ensure_visible_graph_uploaded();
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        self.as_mut_list_state().take_graph_width_changed()
+    }
+
+    pub fn prepare_graph_uploads(&mut self, scroll_width: Option<u16>) {
+        self.as_mut_list_state()
+            .ensure_visible_graph_uploaded(scroll_width);
+    }
+
+    pub fn graph_pieced(&self) -> bool {
+        self.commit_list_state
+            .as_ref()
+            .is_some_and(CommitListState::graph_pieced)
+    }
+
+    pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
+        self.as_mut_list_state().take_pending_scroll()
     }
 }
 

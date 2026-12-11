@@ -65,6 +65,13 @@
                 "head"
               ],
               "default": "latest"
+            },
+            "refs": {
+              "type": "array",
+              "description": "Glob patterns of the refs to show, matched against short names such as `origin/release-*`. Only commits reachable from the matched refs and the primary branch are loaded. The value specified in the command line argument takes precedence.",
+              "items": {
+                "type": "string"
+              }
             }
           },
           "additionalProperties": false
@@ -278,6 +285,48 @@
               "minimum": 1,
               "maximum": 65535,
               "default": 20
+            },
+            "marker_min_width": {
+              "type": "integer",
+              "description": "The width reserved for the marker column when the graph column is sized, including padding.",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 1
+            },
+            "hash_min_width": {
+              "type": "integer",
+              "description": "The width reserved for the hash column when the graph column is sized, including padding.",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 9
+            },
+            "date_min_width": {
+              "type": "integer",
+              "description": "The width reserved for the date column when the graph column is sized, including padding.",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 12
+            },
+            "name_min_width": {
+              "type": "integer",
+              "description": "The width reserved for the name column when the graph column is sized, including padding.",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 12
+            },
+            "graph_lane_bucket": {
+              "type": "integer",
+              "description": "The number of graph lanes per width step. The graph column grows at once and shrinks only by a full step.",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 4
+            },
+            "graph_max_lanes": {
+              "type": "integer",
+              "description": "The maximum number of graph lanes shown. Beyond it the graph is truncated around the selected commit, with lane 0 kept on the left. 0 means no limit.",
+              "minimum": 0,
+              "maximum": 65535,
+              "default": 0
             },
             "date_format": {
               "type": "string",
@@ -703,6 +752,24 @@
           "$ref": "#/definitions/keybindArray"
         },
         "ref_list": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_clear": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_check": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_tags_toggle": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_up": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "ref_filter_down": {
           "$ref": "#/definitions/keybindArray"
         },
         "search": {

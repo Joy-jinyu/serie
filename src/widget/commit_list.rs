@@ -5,7 +5,7 @@ use jiff::tz::TimeZone;
 use laurier::highlight::highlight_matched_text;
 use once_cell::sync::Lazy;
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     crossterm::event::{Event, KeyEvent},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
@@ -18,9 +18,9 @@ use tui_input::{backend::crossterm::EventHandler, Input, InputRequest};
 use crate::{
     app::AppContext,
     color::ColorTheme,
-    config::UserListColumnType,
+    config::{UiListConfig, UserListColumnType},
     git::{Commit, CommitHash, Head, Ref, RefKey},
-    graph::GraphImageManager,
+    graph::{row_clip, rows_lane_span, GraphImageManager, RowWindow},
     protocol::PreparedImage,
     search::{SearchOptions, SearchTarget},
 };
@@ -141,6 +141,13 @@ impl SearchMatchPosition {
     }
 }
 
+/// Query (case-converted as the matcher uses it) and options of the last search pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LastSearch {
+    query: String,
+    options: SearchOptions,
+}
+
 struct SearchMatcher {
     query: String,
     ignore_case: bool,
@@ -184,12 +191,124 @@ impl SearchMatcher {
     }
 }
 
+/// Widths reserved for the non-graph columns, including padding, when the graph is sized.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnMinWidths {
+    pub marker: u16,
+    pub hash: u16,
+    pub date: u16,
+    pub name: u16,
+    pub subject: u16,
+}
+
+/// List settings used to size the graph column on every frame.
+#[derive(Debug, Clone)]
+pub struct ListLayout {
+    pub columns: Vec<UserListColumnType>,
+    pub mins: ColumnMinWidths,
+    pub lane_bucket: usize,
+    /// 0 means no limit. A limit also pins lane 0 while the window is scrolled right.
+    pub max_lanes: usize,
+}
+
+impl ListLayout {
+    pub fn from_config(list: &UiListConfig) -> Self {
+        Self {
+            columns: list.columns.clone(),
+            mins: ColumnMinWidths {
+                marker: list.marker_min_width,
+                hash: list.hash_min_width,
+                date: list.date_min_width,
+                name: list.name_min_width,
+                subject: list.subject_min_width,
+            },
+            lane_bucket: usize::from(list.graph_lane_bucket.max(1)),
+            max_lanes: usize::from(list.graph_max_lanes),
+        }
+    }
+
+    fn min_others_width(&self) -> u16 {
+        let mins = self.mins;
+        self.columns
+            .iter()
+            .map(|col| match col {
+                UserListColumnType::Graph => 0,
+                UserListColumnType::Marker => mins.marker,
+                UserListColumnType::Hash => mins.hash,
+                UserListColumnType::Date => mins.date,
+                UserListColumnType::Name => mins.name,
+                UserListColumnType::Subject => mins.subject,
+            })
+            .fold(0, u16::saturating_add)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LaneSizing {
+    pub cells_per_lane: usize,
+    /// Lanes the visible rows draw.
+    pub needed: usize,
+    /// Lanes of the previous frame, for hysteresis.
+    pub current: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnPlan {
+    pub lanes: usize,
+    /// The visible rows need more lanes than fit. Only a window of lanes is drawn, with an
+    /// indicator cell on each side.
+    pub truncated: bool,
+    /// Graph column width, including the right pad cell and, when truncated, the left one.
+    pub graph_width: u16,
+}
+
+/// Sizes the graph column from the lanes the visible rows need. The budget is what is left after
+/// the reserved widths of the other columns and the pad cell, capped at `max_lanes`. Below the budget, the lane count
+/// rounds up to whole buckets, grows at once, and shrinks only by a full bucket.
+pub fn plan_columns(area_width: u16, layout: &ListLayout, sizing: LaneSizing) -> ColumnPlan {
+    if !layout.columns.contains(&UserListColumnType::Graph) {
+        return ColumnPlan::default();
+    }
+    let cells_per_lane = sizing.cells_per_lane.max(1);
+    let budget_cells =
+        usize::from(area_width.saturating_sub(layout.min_others_width())).saturating_sub(1);
+    let cap = |lanes: usize| match layout.max_lanes {
+        0 => lanes,
+        max => lanes.min(max),
+    };
+    let budget_lanes = cap(budget_cells / cells_per_lane);
+    let needed = sizing.needed.max(1);
+
+    if needed > budget_lanes {
+        // At least one lane stays visible, as before; calc_cell_widths then drops other columns.
+        let lanes = cap(budget_cells.saturating_sub(1) / cells_per_lane).max(1);
+        return ColumnPlan {
+            lanes,
+            truncated: true,
+            graph_width: (lanes * cells_per_lane + 2) as u16,
+        };
+    }
+
+    let bucket = layout.lane_bucket.max(1);
+    let quantised = (needed.div_ceil(bucket) * bucket).min(budget_lanes);
+    let lanes = if quantised >= sizing.current || sizing.current - quantised >= bucket {
+        quantised
+    } else {
+        sizing.current.min(budget_lanes)
+    };
+    ColumnPlan {
+        lanes,
+        truncated: false,
+        graph_width: (lanes * cells_per_lane + 1) as u16,
+    }
+}
+
 #[derive(Debug)]
 pub struct CommitListState<'a> {
     commits: Vec<CommitInfo<'a>>,
     commit_hash_set: FxHashSet<&'a CommitHash>,
     graph_image_manager: GraphImageManager<'a>,
-    graph_cell_width: u16,
+    layout: ListLayout,
     head: &'a Head,
 
     ref_commit_indices: FxHashMap<RefKey<'a>, usize>,
@@ -198,6 +317,7 @@ pub struct CommitListState<'a> {
     search_options: SearchOptions,
     search_input: Input,
     search_matches: Vec<SearchMatch>,
+    last_search: Option<LastSearch>,
 
     marked_commit_hash: Option<CommitHash>,
     selected: usize,
@@ -205,13 +325,57 @@ pub struct CommitListState<'a> {
     total: usize,
     height: usize,
     scrolloff: usize,
+
+    list_width: u16,
+    graph_plan: ColumnPlan,
+    graph_lo: usize,
+    graph_pinned: bool,
+    graph_width_changed: bool,
+
+    /// What the last render left in the list area, so a later frame can scroll it.
+    screen: Option<ListScreen>,
+    /// Which graph rows this frame draws; set with the graph uploads.
+    graph_paint: GraphPaint,
+    /// The scroll the terminal does before this frame, taken by the app.
+    pending_scroll: Option<ListScroll>,
+    /// The graph column on the terminal is pieced together from the rows scrolled in.
+    graph_pieced: bool,
+}
+
+/// The list area the last render drew, and what decides its graph images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListScreen {
+    area: Rect,
+    offset: usize,
+    rows: usize,
+    window: Option<RowWindow>,
+    pinned: bool,
+    graph_width: u16,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum GraphPaint {
+    /// Every visible row, as one image.
+    #[default]
+    Full,
+    /// Rows `start..start + len` only. The terminal still shows the others, moved there by
+    /// scrolling.
+    Rows { start: usize, len: usize },
+}
+
+/// Terminal rows `top..bottom`, scrolled `delta` lines up (down when negative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListScroll {
+    pub top: u16,
+    pub bottom: u16,
+    pub delta: isize,
 }
 
 impl<'a> CommitListState<'a> {
     pub fn new(
         commits: Vec<CommitInfo<'a>>,
         graph_image_manager: GraphImageManager<'a>,
-        graph_cell_width: u16,
+        layout: ListLayout,
         head: &'a Head,
         search_options: SearchOptions,
         scrolloff: usize,
@@ -228,24 +392,130 @@ impl<'a> CommitListState<'a> {
             commits,
             commit_hash_set,
             graph_image_manager,
-            graph_cell_width,
+            layout,
             head,
             ref_commit_indices,
             search_state: SearchState::Inactive,
             search_options,
             search_input: Input::default(),
             search_matches: vec![SearchMatch::default(); total],
+            last_search: None,
             marked_commit_hash: None,
             selected: 0,
             offset: 0,
             total,
             height: 0,
             scrolloff,
+            list_width: 0,
+            graph_plan: ColumnPlan::default(),
+            graph_lo: 0,
+            graph_pinned: false,
+            graph_width_changed: false,
+            screen: None,
+            graph_paint: GraphPaint::Full,
+            pending_scroll: None,
+            graph_pieced: false,
         }
     }
 
+    /// Graph column width from the last `update_list_width`, including its pad cells.
     pub fn graph_area_cell_width(&self) -> u16 {
-        self.graph_cell_width + 1 // right pad
+        self.graph_plan.graph_width
+    }
+
+    /// Records the list width and recomputes the graph column and its lane window.
+    /// Call it once per frame after `update_height`, before the graph uploads.
+    pub fn update_list_width(&mut self, width: u16) {
+        self.list_width = width;
+        self.sync_graph_window();
+    }
+
+    /// Whether the graph column width or the trunk pin changed since the last call. Image cells
+    /// are skipped by the buffer diff, so text left under the images shows through until the
+    /// screen is redrawn.
+    pub fn take_graph_width_changed(&mut self) -> bool {
+        std::mem::take(&mut self.graph_width_changed)
+    }
+
+    fn sync_graph_window(&mut self) {
+        let graph = self.graph_image_manager.graph();
+        let needed = rows_lane_span(graph, self.offset, self.height).map_or(1, |span| span.end + 1);
+        let plan = plan_columns(
+            self.list_width,
+            &self.layout,
+            LaneSizing {
+                cells_per_lane: self.graph_image_manager.cells_per_lane(),
+                needed,
+                current: self.graph_plan.lanes,
+            },
+        );
+        self.graph_width_changed |= plan.graph_width != self.graph_plan.graph_width;
+        self.graph_plan = plan;
+        if plan.lanes == 0 {
+            return;
+        }
+        let (lo, pinned) = if plan.truncated {
+            self.next_graph_window(needed, plan.lanes)
+        } else {
+            (0, false)
+        };
+        self.graph_width_changed |= pinned != self.graph_pinned;
+        self.graph_lo = lo;
+        self.graph_pinned = pinned;
+        self.graph_image_manager.set_window(
+            RowWindow {
+                lo,
+                lanes: plan.lanes - usize::from(pinned),
+            },
+            plan.truncated,
+            pinned,
+        );
+    }
+
+    /// Picks the window from the visible rows alone, so moving the selection within a screen never
+    /// changes a graph image. The window shows as many visible commits as it can; a selected
+    /// commit outside it only gets an arrow. Among equal windows an unpinned one wins, then the
+    /// leftmost. With a lane limit, a window away from the left pins lane 0 in front of it, and
+    /// the window then has one lane less.
+    fn next_graph_window(&self, needed: usize, lanes: usize) -> (usize, bool) {
+        let graph = self.graph_image_manager.graph();
+        let commit_lanes: Vec<usize> = self
+            .commits
+            .iter()
+            .skip(self.offset)
+            .take(self.height)
+            .map(|c| graph.commit_pos_map[&c.commit.commit_hash].0)
+            .collect();
+        let shown = |lo: usize, pinned: bool| {
+            let window_lanes = lanes - usize::from(pinned);
+            commit_lanes
+                .iter()
+                .filter(|&&lane| (pinned && lane == 0) || (lo..lo + window_lanes).contains(&lane))
+                .count()
+        };
+        let mut candidates: Vec<(usize, bool)> = (0..=needed.saturating_sub(lanes))
+            .map(|lo| (lo, false))
+            .collect();
+        if self.layout.max_lanes != 0 && lanes >= 2 {
+            candidates.extend((1..=needed.saturating_sub(lanes - 1).max(1)).map(|lo| (lo, true)));
+        }
+        let best = candidates
+            .iter()
+            .map(|&(lo, pinned)| shown(lo, pinned))
+            .max()
+            .unwrap_or(0);
+        candidates
+            .into_iter()
+            .find(|&(lo, pinned)| shown(lo, pinned) == best)
+            .unwrap_or((0, false))
+    }
+
+    /// Lane window drawn this frame when the graph is truncated. It excludes the pinned lane 0.
+    fn graph_window(&self) -> Option<RowWindow> {
+        self.graph_plan.truncated.then_some(RowWindow {
+            lo: self.graph_lo,
+            lanes: self.graph_plan.lanes - usize::from(self.graph_pinned),
+        })
     }
 
     pub fn marked_commit_hash(&self) -> Option<&CommitHash> {
@@ -284,15 +554,75 @@ impl<'a> CommitListState<'a> {
         }
     }
 
-    pub fn ensure_visible_graph_uploaded(&mut self) {
-        self.commits
-            .iter()
-            .skip(self.offset)
-            .take(self.height)
-            .for_each(|commit_info| {
-                self.graph_image_manager
-                    .ensure_uploaded(&commit_info.commit.commit_hash);
+    /// `scroll_width` is the terminal width when the terminal still shows the last frame and
+    /// scrolling moves its images. A list area that wide whose rows moved is then scrolled,
+    /// and only the rows it brings in get an image.
+    pub fn ensure_visible_graph_uploaded(&mut self, scroll_width: Option<u16>) {
+        let visible = self.commits.iter().skip(self.offset).take(self.height);
+        if self.graph_image_manager.draws_tall_images() {
+            let rows: Vec<CommitHash> = visible.map(|c| c.commit.commit_hash.clone()).collect();
+            self.graph_paint = self.plan_graph_paint(scroll_width, rows.len());
+            let rows = match self.graph_paint {
+                GraphPaint::Full => {
+                    self.graph_pieced = false;
+                    &rows[..]
+                }
+                GraphPaint::Rows { start, len } => {
+                    self.graph_pieced |= len > 0;
+                    &rows[start..start + len]
+                }
+            };
+            if !rows.is_empty() {
+                self.graph_image_manager.ensure_column(rows);
+            }
+            return;
+        }
+        visible.for_each(|commit_info| {
+            self.graph_image_manager
+                .ensure_uploaded(&commit_info.commit.commit_hash);
+        });
+    }
+
+    fn plan_graph_paint(&mut self, scroll_width: Option<u16>, rows: usize) -> GraphPaint {
+        self.pending_scroll = None;
+        let unchanged = |screen: &ListScreen| {
+            Some(screen.area.width) == scroll_width
+                && screen.area.x == 0
+                && screen.area.height as usize == self.height
+                && screen.rows == rows
+                && screen.window == self.graph_window()
+                && screen.pinned == self.graph_pinned
+                && screen.graph_width == self.graph_plan.graph_width
+        };
+        let Some(screen) = self.screen.filter(unchanged) else {
+            return GraphPaint::Full;
+        };
+        let delta = self.offset as isize - screen.offset as isize;
+        let moved = delta.unsigned_abs();
+        if moved >= rows {
+            return GraphPaint::Full;
+        }
+        if delta != 0 {
+            self.pending_scroll = Some(ListScroll {
+                top: screen.area.top(),
+                bottom: screen.area.bottom(),
+                delta,
             });
+        }
+        let start = if delta > 0 { rows - moved } else { 0 };
+        GraphPaint::Rows { start, len: moved }
+    }
+
+    /// Whether the graph column on the terminal is several images, from scrolling. Drawing the
+    /// next frame with `scroll_width: None` sends it as one image again, which also brings back
+    /// any part a terminal that redrew instead of scrolling lost.
+    pub fn graph_pieced(&self) -> bool {
+        self.graph_pieced
+    }
+
+    /// The scroll planned with the graph uploads, which must reach the terminal before the frame.
+    pub fn take_pending_scroll(&mut self) -> Option<ListScroll> {
+        self.pending_scroll.take()
     }
 
     pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
@@ -513,6 +843,29 @@ impl<'a> CommitListState<'a> {
         }
     }
 
+    pub fn selected_commit_timestamp(&self) -> i64 {
+        self.commits[self.current_selected_index()]
+            .commit
+            .committer_date
+            .timestamp()
+            .as_second()
+    }
+
+    /// Selects the commit, or when it is not listed, the first listed commit committed at or
+    /// before `timestamp`, else the last one.
+    pub fn select_commit_hash_or_nearest(&mut self, commit_hash: &CommitHash, timestamp: i64) {
+        if self.commit_hash_set.contains(commit_hash) {
+            self.select_commit_hash(commit_hash);
+            return;
+        }
+        let index = self
+            .commits
+            .iter()
+            .position(|info| info.commit.committer_date.timestamp().as_second() <= timestamp)
+            .unwrap_or(self.total.saturating_sub(1));
+        self.select_index(index);
+    }
+
     pub fn select_commit_hash(&mut self, commit_hash: &CommitHash) {
         if !self.commit_hash_set.contains(commit_hash) {
             return;
@@ -662,12 +1015,7 @@ impl<'a> CommitListState<'a> {
     }
 
     pub fn search_query_cursor_byte_index(&self) -> usize {
-        let query = self.search_input.value();
-        query
-            .char_indices()
-            .nth(self.search_input.cursor())
-            .map_or(query.len(), |(index, _)| index)
-            + 1 // add 1 for "/"
+        crate::app::input_cursor_byte_index(&self.search_input) + 1 // add 1 for "/"
     }
 
     fn update_search_matches(&mut self) {
@@ -681,9 +1029,17 @@ impl<'a> CommitListState<'a> {
             self.search_options.ignore_case,
             self.search_options.fuzzy,
         );
+        // Without fuzzy matching, a query that extends the last one can only match commits that matched it
+        let narrow = !self.search_options.fuzzy
+            && self.last_search.as_ref().is_some_and(|last| {
+                last.options == self.search_options && matcher.query.starts_with(&last.query)
+            });
         let mut match_index = 1;
         for (i, commit_info) in self.commits.iter().enumerate() {
             let m = &mut self.search_matches[i];
+            if narrow && !m.matched() {
+                continue;
+            }
             m.set(
                 commit_info.commit,
                 commit_info.refs.as_slice(),
@@ -695,6 +1051,10 @@ impl<'a> CommitListState<'a> {
                 match_index += 1;
             }
         }
+        self.last_search = Some(LastSearch {
+            query: matcher.query,
+            options: self.search_options,
+        });
     }
 
     fn update_search_after_options_change(&mut self) {
@@ -720,6 +1080,7 @@ impl<'a> CommitListState<'a> {
     }
 
     fn clear_search_matches(&mut self) {
+        self.last_search = None;
         self.search_matches.iter_mut().for_each(|m| m.clear());
     }
 
@@ -771,6 +1132,11 @@ impl<'a> CommitListState<'a> {
         self.graph_image_manager
             .prepared_image(&commit_info.commit.commit_hash)
     }
+
+    fn trunk_image(&self, commit_info: &'a CommitInfo) -> &PreparedImage {
+        self.graph_image_manager
+            .trunk_image(&commit_info.commit.commit_hash)
+    }
 }
 
 pub struct CommitList<'a> {
@@ -792,11 +1158,20 @@ impl<'a> StatefulWidget for CommitList<'a> {
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
         self.update_state(area, state);
+        state.screen = Some(ListScreen {
+            area,
+            offset: state.offset,
+            rows: state.total.saturating_sub(state.offset).min(state.height),
+            window: state.graph_window(),
+            pinned: state.graph_pinned,
+            graph_width: state.graph_plan.graph_width,
+        });
 
         let constraints = calc_cell_widths(
             area.width,
             self.ctx.ui_config.list.subject_min_width,
             state.graph_area_cell_width(),
+            state.graph_plan.truncated.then_some(state.layout.mins),
             self.ctx.ui_config.list.name_width,
             self.ctx.ui_config.list.date_width,
             &self.ctx.ui_config.list.columns,
@@ -837,21 +1212,65 @@ impl CommitList<'_> {
         if area.is_empty() {
             return;
         }
+        let window = state.graph_window();
+        let pinned = window.is_some() && state.graph_pinned;
+        // Untruncated: [images][pad]. Truncated: [mark][images][pad].
+        // Pinned: [lane 0][mark][images][pad], with the mark separating lane 0 from the window.
+        let trunk_width = if pinned {
+            (state.graph_image_manager.cells_per_lane() as u16).min(area.width)
+        } else {
+            0
+        };
+        let mark_x = area.left() + trunk_width;
+        let image_left = if window.is_some() { mark_x + 1 } else { mark_x };
+        let image_width = area.right().saturating_sub(1).saturating_sub(image_left);
+        let tmux_pane_origin = self.ctx.tmux_pane_origin.get();
+        let manager = &state.graph_image_manager;
+        let tall = manager.draws_tall_images();
+        let (start, len) = match state.graph_paint {
+            GraphPaint::Full => (0, area.height),
+            GraphPaint::Rows { start, len } => (start as u16, len as u16),
+        };
+        if let Some(column) = manager
+            .column_image()
+            .filter(|_| tall && len > 0 && start < area.height)
+        {
+            let rows = Rect {
+                y: area.y + start,
+                height: len.min(area.height.saturating_sub(start)),
+                ..area
+            };
+            if let Some(trunk) = manager.trunk_column_image().filter(|_| pinned) {
+                draw_tall_image(buf, trunk, area.left(), trunk_width, rows, tmux_pane_origin);
+            }
+            draw_tall_image(buf, column, image_left, image_width, rows, tmux_pane_origin);
+        }
+        if tall && state.graph_paint != GraphPaint::Full {
+            // The images the scroll moved stay; writing these cells would erase them.
+            let kept = (area.top()..area.bottom())
+                .filter(|y| !(start..start + len).contains(&(y - area.top())));
+            for y in kept {
+                let trunk = area.left()..area.left() + if pinned { trunk_width } else { 0 };
+                for x in trunk.chain(image_left..image_left + image_width) {
+                    buf[(x, y)]
+                        .set_symbol("")
+                        .set_diff_option(CellDiffOption::Skip);
+                }
+            }
+        }
         self.rendering_commit_info_iter(state)
             .for_each(|(i, commit_info)| {
-                let prepared_image = state.prepared_image(commit_info);
-                let max_graph_width = area.width.saturating_sub(1) as usize;
                 let y = area.top() + i as u16;
-                for (x, image_cell) in prepared_image
-                    .cells()
-                    .iter()
-                    .take(max_graph_width)
-                    .enumerate()
-                {
-                    let cell = &mut buf[(area.left() + x as u16, y)];
-                    cell.set_symbol(image_cell.symbol());
-                    cell.set_style(image_cell.style());
-                    cell.set_diff_option(image_cell.diff_option());
+                if !tall {
+                    if pinned {
+                        let trunk = state.trunk_image(commit_info);
+                        draw_image_cells(buf, trunk, area.left(), trunk_width, y, tmux_pane_origin);
+                    }
+                    let image = state.prepared_image(commit_info);
+                    draw_image_cells(buf, image, image_left, image_width, y, tmux_pane_origin);
+                }
+                if let Some(window) = window {
+                    render_window_indicators(buf, area, mark_x, y, commit_info, state, window);
                 }
             });
     }
@@ -1156,10 +1575,92 @@ fn highlighted_spans(
     hm.into_spans()
 }
 
+/// Draws an image covering several rows of `area` from `(left, area.top())`: its first cell
+/// carries the image and every other covered cell is skipped by the buffer diff.
+fn draw_tall_image(
+    buf: &mut Buffer,
+    image: &PreparedImage,
+    left: u16,
+    width: u16,
+    area: Rect,
+    tmux_pane_origin: Option<(u16, u16)>,
+) {
+    let top = area.top();
+    draw_image_cells(buf, image, left, width, top, tmux_pane_origin);
+    let height = (image.rows() as u16).min(area.height);
+    let cells = (image.cells().len() as u16).min(width);
+    for y in top + 1..top + height {
+        for x in left..left + cells {
+            buf[(x, y)]
+                .set_symbol("")
+                .set_diff_option(CellDiffOption::Skip);
+        }
+    }
+}
+
+/// `x` is the real buffer column, which the iTerm2 tmux passthrough positions the image at.
+fn draw_image_cells(
+    buf: &mut Buffer,
+    image: &PreparedImage,
+    left: u16,
+    width: u16,
+    y: u16,
+    tmux_pane_origin: Option<(u16, u16)>,
+) {
+    for (x, image_cell) in image.cells().iter().take(width as usize).enumerate() {
+        let x = left + x as u16;
+        let cell = &mut buf[(x, y)];
+        cell.set_symbol(&image_cell.symbol_at(x, y, tmux_pane_origin));
+        cell.set_style(image_cell.style());
+        cell.set_diff_option(image_cell.diff_option());
+    }
+}
+
+/// Puts the truncation marks in the cells on both sides of the window: an arrow towards the
+/// row's commit when it is outside the window, otherwise a dim `┊` when edges are cut. While
+/// lane 0 is pinned, the left mark always separates it from the window.
+fn render_window_indicators(
+    buf: &mut Buffer,
+    area: Rect,
+    mark_x: u16,
+    y: u16,
+    commit_info: &CommitInfo,
+    state: &CommitListState,
+    window: RowWindow,
+) {
+    if mark_x + 1 >= area.right() {
+        return;
+    }
+    let graph = state.graph_image_manager.graph();
+    let (lane, row) = graph.commit_pos_map[&commit_info.commit.commit_hash];
+    let clip = row_clip(&graph.edges[row], window);
+    let arrow = Style::default().fg(commit_info.graph_color);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let pinned = state.graph_pinned;
+    let left = if lane < window.lo && !(pinned && lane == 0) {
+        Some(("◀", arrow))
+    } else {
+        (pinned || clip.left).then_some(("┊", dim))
+    };
+    let right = if lane >= window.lo + window.lanes {
+        Some(("▶", arrow))
+    } else {
+        clip.right.then_some(("┊", dim))
+    };
+    for (x, mark) in [(mark_x, left), (area.right() - 1, right)] {
+        if let Some((symbol, style)) = mark {
+            buf[(x, y)].set_symbol(symbol).set_style(style);
+        }
+    }
+}
+
+/// `shrink_to` is set while the graph is truncated: name, date and hash then shrink towards
+/// these widths before the drop order (name, date, hash) applies.
 fn calc_cell_widths(
     area_width: u16,
     subject_min_width: u16,
     graph_width: u16,
+    shrink_to: Option<ColumnMinWidths>,
     name_width: u16,
     date_width: u16,
     columns: &[UserListColumnType],
@@ -1191,6 +1692,27 @@ fn calc_cell_widths(
                 date_cell_width = date_width + pad;
             }
             UserListColumnType::Subject => {}
+        }
+    }
+
+    if let Some(mins) = shrink_to {
+        let avail =
+            area_width.saturating_sub(graph_cell_width + marker_cell_width + subject_min_width);
+        let min_name = mins.name.min(name_cell_width);
+        let min_hash = mins.hash.min(hash_cell_width);
+        let min_date = mins.date.min(date_cell_width);
+        let min_total = min_name + min_hash + min_date;
+        if name_cell_width + hash_cell_width + date_cell_width > avail && min_total <= avail {
+            let mut left = avail - min_total;
+            for (cell, min) in [
+                (&mut name_cell_width, min_name),
+                (&mut date_cell_width, min_date),
+                (&mut hash_cell_width, min_hash),
+            ] {
+                let grow = left.min(*cell - min);
+                *cell = min + grow;
+                left -= grow;
+            }
         }
     }
 
@@ -1241,7 +1763,7 @@ fn calc_cell_widths(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{cell::Cell, path::PathBuf};
 
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
@@ -1250,7 +1772,7 @@ mod tests {
         color::GraphColorSet,
         config::{CoreConfig, GraphColorConfig, UiConfig},
         git::Repository,
-        graph::{calc_graph, CellWidthType, GraphImageWidthMode, GraphStyle},
+        graph::{calc_graph, row_lane_span, CellWidthType, GraphImageWidthMode, GraphStyle},
         keybind::KeyBind,
         protocol::ImageProtocol,
         view::ListRefreshViewContext,
@@ -1261,7 +1783,7 @@ mod tests {
         subjects: &[&str],
         f: impl FnOnce(&mut CommitListState<'_>) -> R,
     ) -> R {
-        with_commit_list_state_and_protocol(subjects, &[], ImageProtocol::Iterm2, f)
+        with_commit_list_state_and_protocol(subjects, &[], ImageProtocol::Iterm2 { tmux: false }, f)
     }
 
     fn with_commit_list_state_and_protocol<R>(
@@ -1318,7 +1840,7 @@ mod tests {
         let mut state = CommitListState::new(
             commit_infos,
             graph_image_manager,
-            0,
+            ListLayout::from_config(&UiConfig::default().list),
             repository.head(),
             SearchOptions::default(),
             0,
@@ -1350,7 +1872,7 @@ mod tests {
         with_commit_list_state_and_protocol(
             &["branch", "tag"],
             &refs,
-            ImageProtocol::Iterm2,
+            ImageProtocol::Iterm2 { tmux: false },
             |state| {
                 state.select_commit_hash(tag.target());
                 tree.select_next(); // Branches -> dev
@@ -1371,13 +1893,12 @@ mod tests {
     fn test_graph_diff_preserves_neighboring_cells_and_skips_unchanged_images() {
         let subjects = ["first", "second"];
         for image_protocol in [
-            ImageProtocol::Iterm2,
             ImageProtocol::Kitty,
             ImageProtocol::KittyUnicode { tmux: false },
             ImageProtocol::KittyUnicode { tmux: true },
         ] {
             with_commit_list_state_and_protocol(&subjects, &[], image_protocol, |state| {
-                state.ensure_visible_graph_uploaded();
+                state.ensure_visible_graph_uploaded(None);
                 let ctx = Rc::new(AppContext {
                     repository_path: PathBuf::from("."),
                     keybind: KeyBind::new(None),
@@ -1385,6 +1906,7 @@ mod tests {
                     ui_config: UiConfig::default(),
                     color_theme: ColorTheme::default(),
                     image_protocol,
+                    tmux_pane_origin: Cell::new(None),
                 });
                 let list = CommitList::new(ctx);
                 // Width 2 clips the image cells. Its escape sequence must not skip the next row.
@@ -1407,6 +1929,521 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// `tips` branches off one root commit, so tip `i` (row `i`) sits on lane `i` and the root
+    /// row merges every lane.
+    fn with_fan_out_state<R>(
+        tips: usize,
+        image_protocol: ImageProtocol,
+        f: impl FnOnce(&mut CommitListState<'_>) -> R,
+    ) -> R {
+        let hash = |i: usize| CommitHash::from(format!("{:040x}", i + 1).as_str());
+        let root = hash(tips);
+        let mut commits: Vec<Commit> = (0..tips)
+            .map(|i| Commit {
+                commit_hash: hash(i),
+                subject: format!("tip {i}"),
+                parent_commit_hashes: vec![root.clone()],
+                ..Commit::default()
+            })
+            .collect();
+        commits.push(Commit {
+            commit_hash: root.clone(),
+            subject: "root".into(),
+            ..Commit::default()
+        });
+        let commit_hashes = commits.iter().map(|c| c.commit_hash.clone()).collect();
+        let mut children_map = FxHashMap::default();
+        children_map.insert(root, (0..tips).map(hash).collect());
+        let commit_map = commits
+            .into_iter()
+            .map(|c| (c.commit_hash.clone(), c))
+            .collect();
+        let repository = Repository::new(
+            PathBuf::new(),
+            commit_map,
+            children_map,
+            FxHashMap::default(),
+            Head::None,
+            commit_hashes,
+        );
+        let graph = calc_graph(&repository, None);
+        let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
+        let graph_image_manager = GraphImageManager::new(
+            &graph,
+            &graph_color_set,
+            CellWidthType::Double,
+            GraphStyle::Rounded,
+            false,
+            GraphImageWidthMode::Compact,
+            image_protocol,
+        );
+        let commit_infos = graph
+            .commits
+            .iter()
+            .map(|commit| CommitInfo::new(commit, Vec::new(), Color::Reset))
+            .collect();
+        let mut state = CommitListState::new(
+            commit_infos,
+            graph_image_manager,
+            ListLayout::from_config(&UiConfig::default().list),
+            repository.head(),
+            SearchOptions::default(),
+            0,
+        );
+        state.reset_height(tips + 1);
+        f(&mut state)
+    }
+
+    #[test]
+    fn test_iterm2_draws_the_visible_rows_as_one_image() {
+        use base64::Engine;
+
+        use crate::graph::{build_window_graph_row_image, DrawingPixels, ImageParams};
+
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = Rc::new(AppContext {
+                repository_path: PathBuf::from("."),
+                keybind: KeyBind::new(None),
+                core_config: CoreConfig::default(),
+                ui_config: UiConfig::default(),
+                color_theme: ColorTheme::default(),
+                image_protocol: ImageProtocol::Iterm2 { tmux: false },
+                tmux_pane_origin: Cell::new(None),
+            });
+            state.update_list_width(w);
+            state.ensure_visible_graph_uploaded(None);
+            let area = Rect::new(0, 0, w, 11);
+            let mut before = Buffer::empty(area);
+            CommitList::new(ctx.clone()).render(area, &mut before, state);
+            let images = |buf: &Buffer| {
+                buf.content()
+                    .iter()
+                    .filter(|c| c.symbol().contains("1337;File="))
+                    .count()
+            };
+            assert_eq!(images(&before), 1);
+
+            // Its pixels are the row images stacked, each drawn into the same window.
+            let column = before[(1, 0)].symbol();
+            let png = column
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .split('\u{7}')
+                .next()
+                .unwrap();
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(png)
+                .unwrap();
+            let column = image::load_from_memory(&png).unwrap().to_rgba8();
+            let params = ImageParams::new(
+                &GraphColorSet::new(&GraphColorConfig::default()),
+                CellWidthType::Double,
+                false,
+            );
+            let mut pixels = DrawingPixels::new(&params);
+            let graph = state.graph_image_manager.graph();
+            for (row, commit) in graph.commits.iter().enumerate() {
+                let row_image = build_window_graph_row_image(
+                    graph,
+                    &params,
+                    &mut pixels,
+                    GraphStyle::Rounded,
+                    GraphImageWidthMode::Compact,
+                    &commit.commit_hash,
+                    RowWindow { lo: 0, lanes: 4 },
+                );
+                let row_image = image::load_from_memory(&row_image.bytes)
+                    .unwrap()
+                    .to_rgba8();
+                let (width, height) = row_image.dimensions();
+                for (x, y, pixel) in row_image.enumerate_pixels() {
+                    assert_eq!(
+                        column.get_pixel(x, row as u32 * height + y),
+                        pixel,
+                        "row {row} at {x},{y}"
+                    );
+                }
+                for x in width..column.width() {
+                    assert_eq!(column.get_pixel(x, row as u32 * height)[3], 0, "row {row}");
+                }
+            }
+
+            // Moving within the screen sends nothing for the graph; a changed cell next to the
+            // image still is.
+            select_row(state, 7, w);
+            state.ensure_visible_graph_uploaded(None);
+            let mut after = Buffer::empty(area);
+            CommitList::new(ctx).render(area, &mut after, state);
+            let graph_width = state.graph_area_cell_width();
+            let graph_diff: Vec<_> = before
+                .diff(&after)
+                .into_iter()
+                .filter(|(x, _, _)| *x < graph_width)
+                .collect();
+            assert!(graph_diff.is_empty());
+            after[(9, 4)].set_symbol("x");
+            assert!(before
+                .diff(&after)
+                .iter()
+                .any(|(x, y, _)| (*x, *y) == (9, 4)));
+        });
+    }
+
+    #[test]
+    fn test_iterm2_column_follows_a_window_change_on_the_same_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let ctx = tmux_ctx();
+            let column = |state: &mut CommitListState, w: u16| {
+                state.update_list_width(w);
+                state.ensure_visible_graph_uploaded(None);
+                let area = Rect::new(0, 0, w, 11);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf[(1, 0)].symbol().to_string()
+            };
+            // Four lanes, then seven when the list is wider; the rows stay the same.
+            assert!(column(state, NARROW_LIST_WIDTH).contains("width=8;height=11;"));
+            assert!(column(state, NARROW_LIST_WIDTH + 6).contains("width=14;height=11;"));
+        });
+    }
+
+    #[test]
+    fn test_iterm2_column_is_as_tall_as_the_rows_left_at_the_end() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = tmux_ctx();
+            // 11 commits in a list 15 rows high: the image covers 11 rows and the rest is left
+            // as plain cells.
+            let area = Rect::new(0, 0, w, 15);
+            state.reset_height(15);
+            state.update_list_width(w);
+            state.ensure_visible_graph_uploaded(None);
+            let mut buf = Buffer::empty(area);
+            CommitList::new(ctx).render(area, &mut buf, state);
+            assert!(buf[(1, 0)].symbol().contains("height=11;"));
+            assert_eq!(buf[(1, 10)].diff_option, CellDiffOption::Skip);
+            assert_eq!(buf[(1, 11)].diff_option, CellDiffOption::None);
+            assert_eq!(buf[(1, 11)].symbol(), " ");
+        });
+    }
+
+    fn graph_image_symbols(state: &CommitListState) -> Vec<String> {
+        state
+            .commits
+            .iter()
+            .map(|c| {
+                state
+                    .graph_image_manager
+                    .prepared_image(&c.commit.commit_hash)
+                    .cells()[0]
+                    .symbol_at(0, 0, None)
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    fn select_row(state: &mut CommitListState, row: usize, list_width: u16) {
+        state.select_first();
+        for _ in 0..row {
+            state.select_next();
+        }
+        state.update_list_width(list_width);
+    }
+
+    // Default reserved widths total 54. Width 64 leaves 9 cells, 4 Double lanes, so a window
+    // of 4 lanes plus two indicator cells.
+    const NARROW_LIST_WIDTH: u16 = 64;
+
+    #[test]
+    fn test_fan_out_lanes() {
+        with_fan_out_state(6, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            let graph = state.graph_image_manager.graph();
+            let lanes: Vec<_> = (0..7)
+                .map(|row| row_lane_span(graph, row).map(|span| (span.start, span.end)))
+                .collect();
+            let commit_lanes: Vec<_> = graph
+                .commits
+                .iter()
+                .map(|c| graph.commit_pos_map[&c.commit_hash].0)
+                .collect();
+            assert_eq!(commit_lanes, vec![0, 1, 2, 3, 4, 5, 0]);
+            assert_eq!(lanes[2], Some((0, 2)));
+            assert_eq!(lanes[6], Some((0, 5)));
+        });
+    }
+
+    #[test]
+    fn test_untruncated_graph_keeps_row_images() {
+        with_fan_out_state(6, ImageProtocol::Kitty, |state| {
+            state.ensure_visible_graph_uploaded(None);
+            let original = graph_image_symbols(state);
+
+            state.update_list_width(200);
+            assert_eq!(
+                state.graph_plan,
+                ColumnPlan {
+                    lanes: 8,
+                    truncated: false,
+                    graph_width: 17,
+                }
+            );
+            state.ensure_visible_graph_uploaded(None);
+            assert_eq!(graph_image_symbols(state), original);
+        });
+    }
+
+    #[test]
+    fn test_graph_column_narrows_to_visible_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.reset_height(3); // Rows 0..3 use lanes 0..=2.
+            state.update_list_width(200);
+            assert_eq!(state.graph_plan.lanes, 4);
+            assert_eq!(state.graph_area_cell_width(), 9);
+
+            state.reset_height(11); // The root row uses all 10 lanes.
+            state.update_list_width(200);
+            assert_eq!(state.graph_plan.lanes, 12);
+            assert_eq!(state.graph_area_cell_width(), 25);
+        });
+    }
+
+    #[test]
+    fn test_truncated_window_follows_the_visible_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            state.update_list_width(w);
+            assert_eq!(
+                state.graph_plan,
+                ColumnPlan {
+                    lanes: 4,
+                    truncated: true,
+                    graph_width: 10,
+                }
+            );
+            let mut los = vec![state.graph_lo];
+            // All rows visible: lanes 0..4 show the most commits, wherever the selection is.
+            select_row(state, 9, w);
+            los.push(state.graph_lo);
+            // Three rows: 7..10 show the commits on lanes 7, 8 and 9.
+            state.reset_height(3);
+            select_row(state, 9, w);
+            los.push(state.graph_lo);
+            state.select_prev();
+            state.select_prev();
+            state.update_list_width(w);
+            los.push(state.graph_lo);
+            // Scrolling up to rows 6..9 needs lanes up to 8 only.
+            state.select_prev();
+            state.update_list_width(w);
+            los.push(state.graph_lo);
+            // Rows 8..11: lanes 6..10 show two commits; the root on lane 0 gets an arrow.
+            select_row(state, 10, w);
+            los.push(state.graph_lo);
+            assert_eq!(los, vec![0, 0, 6, 6, 5, 6]);
+        });
+    }
+
+    #[test]
+    fn test_truncated_render_shifts_images_and_marks_cut_rows() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = NARROW_LIST_WIDTH;
+            let ctx = Rc::new(AppContext {
+                repository_path: PathBuf::from("."),
+                keybind: KeyBind::new(None),
+                core_config: CoreConfig::default(),
+                ui_config: UiConfig::default(),
+                color_theme: ColorTheme::default(),
+                image_protocol: ImageProtocol::Iterm2 { tmux: true },
+                tmux_pane_origin: Cell::new(Some((0, 0))),
+            });
+            let render = |state: &mut CommitListState, height: u16| {
+                state.ensure_visible_graph_uploaded(None);
+                let area = Rect::new(0, 0, w, height);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf
+            };
+
+            state.update_list_width(w);
+            let buf = render(state, 11);
+            // One image for all rows starts after the left indicator cell, and tmux is told
+            // that position. The cells it covers are skipped.
+            assert!(buf[(1, 0)].symbol().contains("\x1b\x1b[1;2H"));
+            assert!(buf[(1, 0)].symbol().contains("height=11;"));
+            for y in 1..11u16 {
+                assert_eq!(buf[(1, y)].symbol(), "", "row {y}");
+                assert_eq!(buf[(1, y)].diff_option, CellDiffOption::Skip, "row {y}");
+            }
+            assert_eq!(buf[(0, 0)].symbol(), " ");
+            assert_eq!(buf[(9, 3)].symbol(), " ");
+            assert_eq!(buf[(9, 4)].symbol(), "▶"); // Commit on lane 4.
+            assert_eq!(buf[(9, 10)].symbol(), "┊"); // Root row merges lanes 4..
+            assert_eq!(buf[(10, 0)].symbol(), "│"); // Marker column follows.
+
+            state.reset_height(3);
+            select_row(state, 10, w); // Rows 8..11, lo = 6
+            let buf = render(state, 3);
+            assert_eq!(buf[(0, 0)].symbol(), "┊"); // Lanes 0..6 pass by on the left.
+            assert_eq!(buf[(9, 0)].symbol(), " ");
+            assert_eq!(buf[(9, 1)].symbol(), " ");
+            assert_eq!(buf[(0, 2)].symbol(), "◀"); // The root's commit is on lane 0.
+        });
+    }
+
+    fn tmux_ctx() -> Rc<AppContext> {
+        Rc::new(AppContext {
+            repository_path: PathBuf::from("."),
+            keybind: KeyBind::new(None),
+            core_config: CoreConfig::default(),
+            ui_config: UiConfig::default(),
+            color_theme: ColorTheme::default(),
+            image_protocol: ImageProtocol::Iterm2 { tmux: true },
+            tmux_pane_origin: Cell::new(Some((0, 0))),
+        })
+    }
+
+    #[test]
+    fn test_max_lanes_pins_trunk_when_scrolled() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = 200;
+            state.layout.max_lanes = 4;
+            state.update_list_width(w);
+            assert_eq!(
+                state.graph_plan,
+                ColumnPlan {
+                    lanes: 4,
+                    truncated: true,
+                    graph_width: 10,
+                }
+            );
+            let mut windows = vec![(state.graph_lo, state.graph_pinned)];
+            state.reset_height(3);
+            select_row(state, 10, w);
+            windows.push((state.graph_lo, state.graph_pinned));
+            state.select_prev();
+            state.select_prev();
+            state.update_list_width(w);
+            windows.push((state.graph_lo, state.graph_pinned));
+            select_row(state, 2, w);
+            windows.push((state.graph_lo, state.graph_pinned));
+            select_row(state, 5, w);
+            windows.push((state.graph_lo, state.graph_pinned));
+            // All rows: lanes 0..4 show five commits. Rows 8..11 (lanes 8, 9, 0) show all three
+            // only with lane 0 pinned before lanes 7..10, and moving within that screen keeps it.
+            // Rows 0..3 fit untruncated. Rows 3..6 (lanes 3, 4, 5) fit lanes 2..6.
+            assert_eq!(
+                windows,
+                vec![(0, false), (7, true), (7, true), (0, false), (2, false)]
+            );
+        });
+    }
+
+    #[test]
+    fn test_pinned_trunk_render_positions_images() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let w = 200;
+            state.layout.max_lanes = 4;
+            let ctx = tmux_ctx();
+            let render = |state: &mut CommitListState| {
+                state.ensure_visible_graph_uploaded(None);
+                let area = Rect::new(0, 0, w, 3);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                buf
+            };
+
+            state.update_list_width(w);
+            state.take_graph_width_changed();
+            state.reset_height(3);
+            select_row(state, 10, w); // Rows 8..11: pinned, window 7..10.
+            assert!(state.take_graph_width_changed()); // Pinning needs a redraw.
+            let buf = render(state);
+            // Lane 0 at x 0, the mark at x 2, the window from x 3, the pad at x 9: one image
+            // each for lane 0 and the window, three rows tall.
+            assert!(buf[(0, 0)].symbol().contains("\x1b\x1b[1;1H"));
+            assert!(buf[(0, 0)].symbol().contains("width=2;height=3;"));
+            assert!(buf[(3, 0)].symbol().contains("\x1b\x1b[1;4H"));
+            assert!(buf[(3, 0)].symbol().contains("height=3;"));
+            for y in 1..3u16 {
+                assert_eq!(buf[(0, y)].diff_option, CellDiffOption::Skip, "row {y}");
+                assert_eq!(buf[(3, y)].diff_option, CellDiffOption::Skip, "row {y}");
+            }
+            for y in 0..3u16 {
+                assert_eq!(buf[(2, y)].symbol(), "┊", "row {y}");
+                assert_eq!(buf[(10, y)].symbol(), "│", "row {y}");
+            }
+            assert_eq!(buf[(9, 0)].symbol(), " "); // Commit on lane 8, inside the window.
+        });
+    }
+
+    #[test]
+    fn test_moving_within_a_screen_keeps_every_graph_cell() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
+            let ctx = tmux_ctx();
+            let graph_cells = |state: &mut CommitListState, w: u16, height: u16| {
+                state.ensure_visible_graph_uploaded(None);
+                let area = Rect::new(0, 0, w, height);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(ctx.clone()).render(area, &mut buf, state);
+                let width = state.graph_area_cell_width();
+                (0..height)
+                    .flat_map(|y| (0..width).map(move |x| (x, y)))
+                    .map(|pos| buf[pos].symbol().to_string())
+                    .collect::<Vec<_>>()
+            };
+
+            // Every commit's lane is outside the window at some point, plain and pinned.
+            let w = NARROW_LIST_WIDTH;
+            state.update_list_width(w);
+            let before = graph_cells(state, w, 11);
+            for row in [4, 9, 7, 10, 3, 0] {
+                select_row(state, row, w);
+                assert_eq!(graph_cells(state, w, 11), before, "row {row}");
+            }
+
+            state.layout.max_lanes = 4;
+            state.reset_height(3);
+            select_row(state, 10, 200);
+            let before = graph_cells(state, 200, 3);
+            for _ in 0..2 {
+                state.select_prev();
+                state.update_list_width(200);
+                assert_eq!(graph_cells(state, 200, 3), before);
+            }
+            // Scrolling changes the visible rows, and with them the images.
+            state.select_prev();
+            state.update_list_width(200);
+            assert_ne!(graph_cells(state, 200, 3), before);
+        });
+    }
+
+    #[test]
+    fn test_zero_max_lanes_does_not_limit_or_pin() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.update_list_width(200);
+            assert!(!state.graph_plan.truncated);
+            state.update_list_width(NARROW_LIST_WIDTH);
+            state.reset_height(3);
+            select_row(state, 10, NARROW_LIST_WIDTH);
+            assert_eq!((state.graph_lo, state.graph_pinned), (6, false));
+        });
+    }
+
+    #[test]
+    fn test_graph_width_change_is_reported_once() {
+        with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: false }, |state| {
+            state.update_list_width(200);
+            assert!(state.take_graph_width_changed());
+            state.update_list_width(200);
+            assert!(!state.take_graph_width_changed());
+            state.update_list_width(NARROW_LIST_WIDTH);
+            assert!(state.take_graph_width_changed());
+            assert!(!state.take_graph_width_changed());
+        });
     }
 
     #[test]
@@ -1480,7 +2517,8 @@ mod tests {
                 core_config: CoreConfig::default(),
                 ui_config,
                 color_theme: ColorTheme::default(),
-                image_protocol: ImageProtocol::Iterm2,
+                image_protocol: ImageProtocol::Iterm2 { tmux: false },
+                tmux_pane_origin: Cell::new(None),
             });
             for width in [1, 80] {
                 let area = Rect::new(0, 0, width, 3);
@@ -1903,6 +2941,118 @@ mod tests {
         }
     }
 
+    type MatchSnapshot = (
+        Option<usize>,
+        Option<Vec<usize>>,
+        Option<Vec<usize>>,
+        Vec<(String, Vec<usize>)>,
+    );
+
+    fn match_snapshot(state: &CommitListState<'_>) -> Vec<MatchSnapshot> {
+        let indices =
+            |p: &Option<SearchMatchPosition>| p.as_ref().map(|p| p.matched_indices.clone());
+        state
+            .search_matches
+            .iter()
+            .map(|m| {
+                let mut refs: Vec<_> = m
+                    .refs
+                    .iter()
+                    .map(|(name, p)| (name.clone(), p.matched_indices.clone()))
+                    .collect();
+                refs.sort();
+                (
+                    m.matched().then_some(m.match_index),
+                    indices(&m.subject),
+                    indices(&m.commit_hash),
+                    refs,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_search_while_typing_matches_searching_the_whole_query() {
+        enum Step {
+            Key(KeyCode),
+            IgnoreCase,
+            Fuzzy,
+            Target,
+            Restart,
+        }
+        use Step::*;
+        let subjects = &[
+            "Fix parser",
+            "fix graph",
+            "feat: FIX it",
+            "fx",
+            "ΑΣΑ",
+            "ας",
+            "other",
+        ];
+        let steps = [
+            Key(KeyCode::Char('f')),
+            Key(KeyCode::Char('i')),
+            Key(KeyCode::Char('x')),
+            IgnoreCase,
+            Key(KeyCode::Char(' ')),
+            Key(KeyCode::Backspace),
+            Key(KeyCode::Left),
+            Key(KeyCode::Char('I')),
+            Key(KeyCode::Backspace),
+            Key(KeyCode::End),
+            Fuzzy,
+            Key(KeyCode::Char('p')),
+            Fuzzy,
+            Target,
+            Key(KeyCode::Char('a')),
+            Target,
+            Key(KeyCode::Char('u')),
+            IgnoreCase,
+        ];
+        let sigma_steps = [
+            IgnoreCase,
+            Key(KeyCode::Char('Α')),
+            Key(KeyCode::Char('Σ')),
+            Key(KeyCode::Char('Α')),
+        ];
+        let restart_steps = [
+            Key(KeyCode::Char('f')),
+            Restart,
+            Key(KeyCode::Char('f')),
+            Key(KeyCode::Char('i')),
+        ];
+        for steps in [&steps[..], &sigma_steps[..], &restart_steps[..]] {
+            with_commit_list_state(subjects, |state| {
+                state.start_search();
+                for step in steps {
+                    match step {
+                        Key(code) => state.handle_search_input(KeyEvent::from(*code)),
+                        IgnoreCase => state.toggle_ignore_case(),
+                        Fuzzy => state.toggle_fuzzy(),
+                        Target => state.toggle_search_target(),
+                        Restart => {
+                            state.cancel_search();
+                            state.start_search();
+                        }
+                    }
+                    let query = state.search_input.value().to_string();
+                    let options = state.search_options();
+                    let expected = with_commit_list_state(subjects, |fresh| {
+                        fresh.restore_search_options(options);
+                        input_search_query(fresh, &query);
+                        match_snapshot(fresh)
+                    });
+                    assert_eq!(
+                        match_snapshot(state),
+                        expected,
+                        "query {query:?} {options:?}"
+                    );
+                }
+            });
+        }
+    }
+
     #[test]
     fn test_search_query_cursor_byte_index_tracks_unicode_input() {
         let query = "a界e\u{301}👩‍💻";
@@ -2121,6 +3271,114 @@ mod tests {
         });
     }
 
+    fn plan(area_width: u16, needed: usize, current: usize) -> ColumnPlan {
+        plan_columns(
+            area_width,
+            &ListLayout::from_config(&UiConfig::default().list),
+            LaneSizing {
+                cells_per_lane: 2,
+                needed,
+                current,
+            },
+        )
+    }
+
+    #[test]
+    fn test_plan_columns() {
+        let untruncated = |lanes: usize| ColumnPlan {
+            lanes,
+            truncated: false,
+            graph_width: (lanes * 2 + 1) as u16,
+        };
+        // 80 - 54 reserved - 1 pad = 25 cells, 12 Double lanes.
+        assert_eq!(plan(80, 5, 0), untruncated(8)); // Rounds up to a bucket.
+        assert_eq!(plan(80, 6, 4), untruncated(8)); // Grows at once.
+        assert_eq!(plan(80, 3, 5), untruncated(5)); // Less than a bucket smaller: kept.
+        assert_eq!(plan(80, 3, 8), untruncated(4)); // A full bucket smaller: shrinks.
+        assert_eq!(plan(80, 11, 0), untruncated(12)); // Capped at the budget.
+        assert_eq!(plan(80, 12, 0), untruncated(12));
+        assert_eq!(
+            plan(80, 13, 0),
+            ColumnPlan {
+                lanes: 12,
+                truncated: true,
+                graph_width: 26,
+            }
+        );
+        // Without room for one lane, one lane is still shown.
+        let one_lane = ColumnPlan {
+            lanes: 1,
+            truncated: true,
+            graph_width: 4,
+        };
+        assert_eq!(plan(56, 1, 0), one_lane);
+        assert_eq!(plan(0, 1, 0), one_lane);
+
+        let mut capped = ListLayout::from_config(&UiConfig::default().list);
+        capped.max_lanes = 10;
+        let capped_plan = |needed| {
+            plan_columns(
+                214,
+                &capped,
+                LaneSizing {
+                    cells_per_lane: 2,
+                    needed,
+                    current: 0,
+                },
+            )
+        };
+        assert_eq!(capped_plan(5), untruncated(8));
+        assert_eq!(capped_plan(9), untruncated(10)); // The bucket rounds up to 12, capped at 10.
+        assert_eq!(capped_plan(10), untruncated(10));
+        assert_eq!(
+            capped_plan(11),
+            ColumnPlan {
+                lanes: 10,
+                truncated: true,
+                graph_width: 22,
+            }
+        );
+        assert_eq!(plan(214, 11, 0), untruncated(12)); // 0 means no limit.
+
+        let mut layout = ListLayout::from_config(&UiConfig::default().list);
+        layout
+            .columns
+            .retain(|col| *col != UserListColumnType::Graph);
+        let sizing = LaneSizing {
+            cells_per_lane: 2,
+            needed: 4,
+            current: 4,
+        };
+        assert_eq!(plan_columns(120, &layout, sizing), ColumnPlan::default());
+    }
+
+    #[test]
+    fn test_calc_cell_widths_shrinks_columns_only_when_truncated() {
+        let columns = UiConfig::default().list.columns;
+        let mins = ListLayout::from_config(&UiConfig::default().list).mins;
+        // Graph 26 + marker 1 + subject 20 leave 33 cells; name 22 + hash 9 + date 12 need 43.
+        let shrunk = calc_cell_widths(80, 20, 26, Some(mins), 20, 10, &columns);
+        let dropped = calc_cell_widths(80, 20, 26, None, 20, 10, &columns);
+        let expected_shrunk = vec![
+            Constraint::Length(26),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(12), // Name at its reserved width
+            Constraint::Length(9),
+            Constraint::Length(12),
+        ];
+        let expected_dropped = vec![
+            Constraint::Length(26),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(0), // Name dropped, as before
+            Constraint::Length(9),
+            Constraint::Length(12),
+        ];
+        assert_eq!(shrunk, expected_shrunk);
+        assert_eq!(dropped, expected_dropped);
+    }
+
     #[test]
     fn test_calc_cell_widths_all_columns() {
         let area_width = 80;
@@ -2141,6 +3399,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2177,6 +3436,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2215,6 +3475,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2254,6 +3515,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,
@@ -2291,6 +3553,7 @@ mod tests {
             area_width,
             subject_min_width,
             graph_width,
+            None,
             name_width,
             date_width,
             &columns,

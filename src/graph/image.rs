@@ -9,6 +9,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use image::{
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    ImageEncoder,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -38,6 +42,14 @@ pub enum GraphImageWidthMode {
 #[derive(Debug)]
 pub struct GraphImageManager<'a> {
     prepared_image_map: FxHashMap<CommitHash, PreparedImage>,
+    trunk_image_map: FxHashMap<CommitHash, PreparedImage>,
+    /// The visible rows drawn as one image, keyed by those rows.
+    column: Option<(Vec<CommitHash>, PreparedImage)>,
+    trunk_column: Option<(Vec<CommitHash>, PreparedImage)>,
+    column_rows: PackedRows,
+    trunk_column_rows: PackedRows,
+    /// `None` once the drawings have more colors than a palette holds.
+    column_palette: Option<ColumnPalette>,
     image_ids: FxHashSet<u32>,
     pending_uploads: Vec<String>,
 
@@ -49,7 +61,11 @@ pub struct GraphImageManager<'a> {
     drawing_pixels: DrawingPixels,
     image_protocol: ImageProtocol,
     session_nonce: u32,
+    window: Option<RowWindow>,
+    pin_trunk: bool,
 }
+
+const TRUNK_WINDOW: RowWindow = RowWindow { lo: 0, lanes: 1 };
 
 impl<'a> GraphImageManager<'a> {
     pub fn new(
@@ -66,6 +82,12 @@ impl<'a> GraphImageManager<'a> {
 
         GraphImageManager {
             prepared_image_map: FxHashMap::default(),
+            trunk_image_map: FxHashMap::default(),
+            column: None,
+            trunk_column: None,
+            column_rows: PackedRows::default(),
+            trunk_column_rows: PackedRows::default(),
+            column_palette: Some(ColumnPalette::default()),
             image_ids: FxHashSet::default(),
             pending_uploads: Vec::default(),
             graph,
@@ -76,6 +98,8 @@ impl<'a> GraphImageManager<'a> {
             drawing_pixels,
             image_protocol,
             session_nonce: create_session_nonce(),
+            window: None,
+            pin_trunk: false,
         }
     }
 
@@ -83,16 +107,244 @@ impl<'a> GraphImageManager<'a> {
         self.prepared_image_map.get(commit_hash).unwrap()
     }
 
+    /// Lane 0 of the row, drawn on its own while the trunk is pinned.
+    pub fn trunk_image(&self, commit_hash: &CommitHash) -> &PreparedImage {
+        self.trunk_image_map.get(commit_hash).unwrap()
+    }
+
     pub fn graph(&self) -> &'a Graph<'a> {
         self.graph
     }
 
-    pub fn graph_cell_width(&self) -> u16 {
-        let cell_count = (self.graph.max_pos_x + 1) as u16;
+    /// Number of terminal cells one lane occupies.
+    pub fn cells_per_lane(&self) -> usize {
         match self.cell_width_type {
-            CellWidthType::Double => cell_count * 2,
-            CellWidthType::Single => cell_count,
+            CellWidthType::Double => 2,
+            CellWidthType::Single => 1,
         }
+    }
+
+    /// Sets the lane window that rows are drawn into. Untruncated Compact rows keep the
+    /// original drawing, so their images stay identical. `pin_trunk` also prepares a separate
+    /// lane 0 image, per row or per column. A change drops the prepared row and column images.
+    pub fn set_window(&mut self, window: RowWindow, truncated: bool, pin_trunk: bool) {
+        let window =
+            (truncated || self.image_width_mode == GraphImageWidthMode::Fixed).then_some(window);
+        if self.window != window {
+            self.window = window;
+            self.prepared_image_map.clear();
+            self.column = None;
+        }
+        if self.pin_trunk != pin_trunk {
+            self.pin_trunk = pin_trunk;
+            self.trunk_image_map.clear();
+            self.trunk_column = None;
+        }
+    }
+
+    /// Whether the visible rows are drawn as one image per graph part (`ensure_column`) instead
+    /// of one image per row (`ensure_uploaded`).
+    pub fn draws_tall_images(&self) -> bool {
+        self.image_protocol.draws_tall_images()
+    }
+
+    /// Draws `rows`, top to bottom, as one image for the window and, while lane 0 is pinned, one
+    /// for lane 0. They are kept while the rows and the window stay the same, so moving the
+    /// selection within a screen leaves their cells unchanged.
+    pub fn ensure_column(&mut self, rows: &[CommitHash]) {
+        if self.column.as_ref().is_none_or(|(key, _)| key != rows) {
+            let image = self.prepare_column_image(rows, false);
+            self.column = Some((rows.to_vec(), image));
+        }
+        if self.pin_trunk
+            && self
+                .trunk_column
+                .as_ref()
+                .is_none_or(|(key, _)| key != rows)
+        {
+            let image = self.prepare_column_image(rows, true);
+            self.trunk_column = Some((rows.to_vec(), image));
+        }
+    }
+
+    pub fn column_image(&self) -> Option<&PreparedImage> {
+        self.column.as_ref().map(|(_, image)| image)
+    }
+
+    /// Lane 0 of the visible rows, while it is pinned.
+    pub fn trunk_column_image(&self) -> Option<&PreparedImage> {
+        self.trunk_column
+            .as_ref()
+            .filter(|_| self.pin_trunk)
+            .map(|(_, image)| image)
+    }
+
+    /// Draws `rows` as one image of the window, or of lane 0 when `trunk`. Rows are kept packed
+    /// between calls, so scrolling draws only the rows that came into view.
+    fn prepare_column_image(&mut self, rows: &[CommitHash], trunk: bool) -> PreparedImage {
+        let window = if trunk {
+            Some(TRUNK_WINDOW)
+        } else {
+            self.window
+        };
+        let cache = if trunk {
+            &mut self.trunk_column_rows
+        } else {
+            &mut self.column_rows
+        };
+        let mut cache = std::mem::take(cache);
+        let encoded = self.encode_palette_column(rows, window, &mut cache);
+        if trunk {
+            self.trunk_column_rows = cache;
+        } else {
+            self.column_rows = cache;
+        }
+        let (bytes, cell_count) = encoded.unwrap_or_else(|| self.encode_rgba_column(rows, window));
+        let cell_width = cell_count * self.cells_per_lane();
+        self.image_protocol
+            .prepare_tall_image(&bytes, cell_width, rows.len())
+    }
+
+    /// The column as a palette PNG and its width in lanes, or `None` when the drawings have more
+    /// colors than a palette holds.
+    fn encode_palette_column(
+        &mut self,
+        rows: &[CommitHash],
+        window: Option<RowWindow>,
+        cache: &mut PackedRows,
+    ) -> Option<(Vec<u8>, usize)> {
+        loop {
+            let mut palette = self.column_palette.take()?;
+            match self.palette_column(rows, window, cache, &mut palette) {
+                Some(encoded) => {
+                    self.column_palette = Some(palette);
+                    return Some(encoded);
+                }
+                None => {
+                    // Packed rows use the old bit depth.
+                    cache.rows.clear();
+                    self.column_rows.rows.clear();
+                    self.trunk_column_rows.rows.clear();
+                    if palette.depth < 8 {
+                        palette.depth = 8;
+                        self.column_palette = Some(palette);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `None` when a color does not fit the palette at its bit depth.
+    fn palette_column(
+        &mut self,
+        rows: &[CommitHash],
+        window: Option<RowWindow>,
+        cache: &mut PackedRows,
+        palette: &mut ColumnPalette,
+    ) -> Option<(Vec<u8>, usize)> {
+        let lane_px = self.image_params.width as usize;
+        let row_px = self.image_params.height as usize;
+        if cache.window != window {
+            cache.window = window;
+            cache.rows.clear();
+        }
+        cache.clock += 1;
+        for commit_hash in rows {
+            if let Some(row) = cache.rows.get_mut(commit_hash) {
+                row.used = cache.clock;
+                continue;
+            }
+            let (cell_count, pixels) = self.draw_column_row(commit_hash, window);
+            let data = palette.pack(&pixels, cell_count * lane_px)?;
+            let row = PackedRow {
+                cell_count,
+                data,
+                used: cache.clock,
+            };
+            cache.rows.insert(commit_hash.clone(), row);
+        }
+        cache.evict(rows.len());
+
+        let cell_count = rows
+            .iter()
+            .map(|commit_hash| cache.rows[commit_hash].cell_count)
+            .max()
+            .unwrap_or(1);
+        let width = cell_count * lane_px;
+        // Each line starts with its filter type byte. Index 0 is transparent, so rows narrower
+        // than the widest one stay transparent on the right, like the cells next to a narrower
+        // row image.
+        let stride = palette.line_len(width) + 1;
+        let mut lines = vec![0; stride * row_px * rows.len()];
+        for (i, commit_hash) in rows.iter().enumerate() {
+            let row = &cache.rows[commit_hash];
+            let row_line_len = palette.line_len(row.cell_count * lane_px);
+            for (y, line) in row.data.chunks_exact(row_line_len).enumerate() {
+                let start = (i * row_px + y) * stride + 1;
+                lines[start..start + row_line_len].copy_from_slice(line);
+            }
+        }
+        let bytes = palette.encode(lines, stride, width as u32, (row_px * rows.len()) as u32);
+        Some((bytes, cell_count))
+    }
+
+    /// The column as an RGBA PNG and its width in lanes.
+    fn encode_rgba_column(
+        &mut self,
+        rows: &[CommitHash],
+        window: Option<RowWindow>,
+    ) -> (Vec<u8>, usize) {
+        let lane_px = self.image_params.width as usize;
+        let row_px = self.image_params.height as usize;
+        let drawn: Vec<(usize, Vec<u8>)> = rows
+            .iter()
+            .map(|commit_hash| self.draw_column_row(commit_hash, window))
+            .collect();
+
+        // Rows narrower than the widest one stay transparent on the right, like the cells
+        // next to a narrower row image.
+        let cell_count = drawn.iter().map(|(count, _)| *count).max().unwrap_or(1);
+        let width = cell_count * lane_px;
+        let mut canvas = vec![0; width * row_px * rows.len() * 4];
+        for (i, (count, pixels)) in drawn.iter().enumerate() {
+            let row_bytes = count * lane_px * 4;
+            for y in 0..row_px {
+                let start = ((i * row_px + y) * width) * 4;
+                canvas[start..start + row_bytes]
+                    .copy_from_slice(&pixels[y * row_bytes..(y + 1) * row_bytes]);
+            }
+        }
+        let bytes = build_column_image(&canvas, width as u32, (row_px * rows.len()) as u32);
+        (bytes, cell_count)
+    }
+
+    /// The cell count and RGBA pixels of a row in a column image.
+    fn draw_column_row(
+        &mut self,
+        commit_hash: &CommitHash,
+        window: Option<RowWindow>,
+    ) -> (usize, Vec<u8>) {
+        let (commit, cell_count, edges) = match window {
+            Some(window) => {
+                window_row_drawing(self.graph, self.image_width_mode, commit_hash, window)
+            }
+            None => {
+                let (pos_x, pos_y) = self.graph.commit_pos_map[commit_hash];
+                let edges = &self.graph.edges[pos_y];
+                let cell_count =
+                    single_row_cell_count(self.graph, self.image_width_mode, pos_x, edges);
+                (Some((pos_x, pos_x)), cell_count, edges.clone())
+            }
+        };
+        let pixels = draw_graph_row_pixels(
+            commit,
+            cell_count,
+            &edges,
+            &self.image_params,
+            &mut self.drawing_pixels,
+            self.graph_style,
+        );
+        (cell_count, pixels)
     }
 
     pub fn image_ids(&self) -> &FxHashSet<u32> {
@@ -104,25 +356,187 @@ impl<'a> GraphImageManager<'a> {
     }
 
     pub fn ensure_uploaded(&mut self, commit_hash: &CommitHash) {
-        if self.prepared_image_map.contains_key(commit_hash) {
-            return;
+        if !self.prepared_image_map.contains_key(commit_hash) {
+            let image_id = graph_image_id(self.session_nonce, commit_hash, false);
+            let image = self.prepare_row_image(commit_hash, self.window, image_id);
+            self.prepared_image_map.insert(commit_hash.clone(), image);
         }
-        let image_id = graph_image_id(self.session_nonce, commit_hash);
-        let graph_row_image = build_single_graph_row_image(
-            self.graph,
-            &self.image_params,
-            &mut self.drawing_pixels,
-            self.graph_style,
-            self.image_width_mode,
-            commit_hash,
-        );
+        if self.pin_trunk && !self.trunk_image_map.contains_key(commit_hash) {
+            let image_id = graph_image_id(self.session_nonce, commit_hash, true);
+            let image = self.prepare_row_image(commit_hash, Some(TRUNK_WINDOW), image_id);
+            self.trunk_image_map.insert(commit_hash.clone(), image);
+        }
+    }
+
+    fn prepare_row_image(
+        &mut self,
+        commit_hash: &CommitHash,
+        window: Option<RowWindow>,
+        image_id: u32,
+    ) -> PreparedImage {
+        let graph_row_image = match window {
+            Some(window) => build_window_graph_row_image(
+                self.graph,
+                &self.image_params,
+                &mut self.drawing_pixels,
+                self.graph_style,
+                self.image_width_mode,
+                commit_hash,
+                window,
+            ),
+            None => build_single_graph_row_image(
+                self.graph,
+                &self.image_params,
+                &mut self.drawing_pixels,
+                self.graph_style,
+                self.image_width_mode,
+                commit_hash,
+            ),
+        };
         let mut image =
             graph_row_image.prepare(self.cell_width_type, self.image_protocol, image_id);
         if let Some(upload_data) = image.take_upload_data() {
             self.pending_uploads.push(upload_data);
         }
-        self.prepared_image_map.insert(commit_hash.clone(), image);
         self.image_ids.insert(image_id);
+        image
+    }
+}
+
+/// Rows of one column image, packed into palette indices, for the window they were drawn in.
+#[derive(Debug, Default)]
+struct PackedRows {
+    window: Option<RowWindow>,
+    rows: FxHashMap<CommitHash, PackedRow>,
+    /// Counts the images drawn; rows keep the count of the last image they were in.
+    clock: u64,
+    /// Twice the most rows one image had, so the rows of a screen stay while a scroll draws only
+    /// the rows it brings in.
+    capacity: usize,
+}
+
+impl PackedRows {
+    /// Drops the least recently used rows past the capacity.
+    fn evict(&mut self, image_rows: usize) {
+        self.capacity = self.capacity.max(image_rows * 2);
+        if self.rows.len() <= self.capacity {
+            return;
+        }
+        let mut used: Vec<u64> = self.rows.values().map(|row| row.used).collect();
+        used.sort_unstable();
+        let keep_from = used[used.len() - self.capacity];
+        self.rows.retain(|_, row| row.used >= keep_from);
+    }
+}
+
+#[derive(Debug)]
+struct PackedRow {
+    cell_count: usize,
+    /// `ImageParams::height` lines of `ColumnPalette::line_len` bytes.
+    data: Vec<u8>,
+    used: u64,
+}
+
+/// Colors of the column images. A column has a few colors, so palette indices make its data a
+/// fraction of RGBA, which keeps encoding cheap and the PNG small; decoded pixels are the same.
+/// Index 0 is transparent and indices never change, so packed rows stay valid while `depth` does.
+#[derive(Debug)]
+struct ColumnPalette {
+    colors: Vec<u32>,
+    /// Bits per pixel, 4 or 8.
+    depth: usize,
+}
+
+impl Default for ColumnPalette {
+    fn default() -> Self {
+        Self {
+            colors: vec![0],
+            depth: 4,
+        }
+    }
+}
+
+impl ColumnPalette {
+    fn line_len(&self, width: usize) -> usize {
+        (width * self.depth).div_ceil(8)
+    }
+
+    /// Packs RGBA lines `width` pixels wide, or `None` when a color does not fit.
+    fn pack(&mut self, rgba: &[u8], width: usize) -> Option<Vec<u8>> {
+        let line_len = self.line_len(width);
+        let per_byte = 8 / self.depth;
+        let mut data = vec![0; rgba.len() / 4 / width * line_len];
+        let (mut last_color, mut last_index) = (0, 0);
+        for (line, packed) in rgba
+            .chunks_exact(width * 4)
+            .zip(data.chunks_exact_mut(line_len))
+        {
+            for (x, pixel) in line.as_chunks::<4>().0.iter().enumerate() {
+                let color = u32::from_ne_bytes(*pixel);
+                if color != last_color {
+                    last_color = color;
+                    last_index = self.index(color)?;
+                }
+                if last_index != 0 {
+                    let shift = (per_byte - 1 - x % per_byte) * self.depth;
+                    packed[x / per_byte] |= last_index << shift;
+                }
+            }
+        }
+        Some(data)
+    }
+
+    fn index(&mut self, color: u32) -> Option<u8> {
+        if let Some(index) = self.colors.iter().position(|&c| c == color) {
+            return Some(index as u8);
+        }
+        if self.colors.len() == 1 << self.depth {
+            return None;
+        }
+        self.colors.push(color);
+        Some((self.colors.len() - 1) as u8)
+    }
+
+    /// `lines` are `stride` bytes each: a zero, then the packed pixels. They are filtered with
+    /// Up, since the lines of a column repeat a lot, and compressed in one call at zlib's default
+    /// level; the png crate compresses line by line, which costs about 1 ms per image of 2600
+    /// lines. Measured on 78 rows of 65 lanes: 24 KB in 5 ms, where RGBA took 73 KB in 50 ms.
+    fn encode(&self, mut lines: Vec<u8>, stride: usize, width: u32, height: u32) -> Vec<u8> {
+        const UP: u8 = 2;
+        // Bottom up, so each line is filtered against the line above before that one is.
+        for end in (stride..=lines.len()).rev().step_by(stride) {
+            let start = end - stride;
+            if start >= stride {
+                let (above, line) = lines.split_at_mut(start);
+                let above = &above[start - stride + 1..];
+                for (byte, prior) in line[1..].iter_mut().zip(above) {
+                    *byte = byte.wrapping_sub(*prior);
+                }
+            }
+            lines[start] = UP;
+        }
+        let idat = miniz_oxide::deflate::compress_to_vec_zlib(&lines, 6);
+
+        let colors: Vec<[u8; 4]> = self.colors.iter().map(|c| c.to_ne_bytes()).collect();
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(if self.depth == 4 {
+            png::BitDepth::Four
+        } else {
+            png::BitDepth::Eight
+        });
+        encoder.set_palette(
+            colors
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2]])
+                .collect::<Vec<_>>(),
+        );
+        encoder.set_trns(colors.iter().map(|c| c[3]).collect::<Vec<_>>());
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &idat).unwrap();
+        writer.finish().unwrap();
+        bytes
     }
 }
 
@@ -168,10 +582,13 @@ fn create_session_nonce() -> u32 {
     hasher.finish() as u32
 }
 
-fn graph_image_id(session_nonce: u32, commit_hash: &CommitHash) -> u32 {
+fn graph_image_id(session_nonce: u32, commit_hash: &CommitHash, trunk: bool) -> u32 {
     let mut hasher = rustc_hash::FxHasher::default();
     session_nonce.hash(&mut hasher);
     commit_hash.hash(&mut hasher);
+    if trunk {
+        trunk.hash(&mut hasher);
+    }
     hasher.finish() as u32
 }
 
@@ -248,13 +665,7 @@ pub fn build_single_graph_row_image(
 ) -> GraphRowImage {
     let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
     let edges = &graph.edges[pos_y];
-
-    let max_pos_x = match image_width_mode {
-        GraphImageWidthMode::Compact => edges.iter().map(|e| e.pos_x).fold(pos_x, usize::max),
-        GraphImageWidthMode::Fixed => graph.max_pos_x,
-    };
-
-    let cell_count = max_pos_x + 1;
+    let cell_count = single_row_cell_count(graph, image_width_mode, pos_x, edges);
 
     calc_graph_row_image(
         pos_x,
@@ -264,6 +675,108 @@ pub fn build_single_graph_row_image(
         drawing_pixels,
         graph_style,
     )
+}
+
+fn single_row_cell_count(
+    graph: &Graph<'_>,
+    image_width_mode: GraphImageWidthMode,
+    pos_x: usize,
+    edges: &[Edge],
+) -> usize {
+    let max_pos_x = match image_width_mode {
+        GraphImageWidthMode::Compact => edges
+            .iter()
+            .map(|e| usize::from(e.pos_x))
+            .fold(pos_x, usize::max),
+        GraphImageWidthMode::Fixed => graph.max_pos_x,
+    };
+    max_pos_x + 1
+}
+
+/// Lanes `[lo, lo + lanes)` that a row is drawn into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowWindow {
+    pub lo: usize,
+    pub lanes: usize,
+}
+
+impl RowWindow {
+    pub fn contains(&self, lane: usize) -> bool {
+        lane >= self.lo && lane < self.lo + self.lanes
+    }
+}
+
+/// Which sides of the window a row has edges past.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RowClip {
+    pub left: bool,
+    pub right: bool,
+}
+
+pub fn row_clip(edges: &[Edge], window: RowWindow) -> RowClip {
+    edges.iter().fold(RowClip::default(), |clip, edge| RowClip {
+        left: clip.left || usize::from(edge.pos_x) < window.lo,
+        right: clip.right || usize::from(edge.pos_x) >= window.lo + window.lanes,
+    })
+}
+
+/// Draws a row inside `window` only: edges outside are dropped, the rest shift by `-lo`, and the
+/// commit circle is skipped when the commit is outside. Colors keep the global lane index.
+pub fn build_window_graph_row_image(
+    graph: &Graph<'_>,
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+    image_width_mode: GraphImageWidthMode,
+    commit_hash: &CommitHash,
+    window: RowWindow,
+) -> GraphRowImage {
+    let (commit, cell_count, edges) =
+        window_row_drawing(graph, image_width_mode, commit_hash, window);
+    draw_graph_row(
+        commit,
+        cell_count,
+        &edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    )
+}
+
+/// The commit circle `(cell, color lane)`, the cell count and the shifted edges of a row drawn
+/// inside `window`.
+fn window_row_drawing(
+    graph: &Graph<'_>,
+    image_width_mode: GraphImageWidthMode,
+    commit_hash: &CommitHash,
+    window: RowWindow,
+) -> (Option<(usize, usize)>, usize, Vec<Edge>) {
+    let (pos_x, pos_y) = graph.commit_pos_map[&commit_hash];
+    let edges: Vec<Edge> = graph.edges[pos_y]
+        .iter()
+        .filter(|e| window.contains(usize::from(e.pos_x)))
+        .map(|e| {
+            Edge::new(
+                e.edge_type,
+                usize::from(e.pos_x) - window.lo,
+                usize::from(e.associated_line_pos_x),
+            )
+        })
+        .collect();
+    let commit = window.contains(pos_x).then(|| (pos_x - window.lo, pos_x));
+
+    let cell_count = match image_width_mode {
+        GraphImageWidthMode::Compact => {
+            let commit_cell = commit.map_or(0, |(cell, _)| cell);
+            edges
+                .iter()
+                .map(|e| usize::from(e.pos_x))
+                .fold(commit_cell, usize::max)
+                + 1
+        }
+        GraphImageWidthMode::Fixed => window.lanes,
+    };
+    (commit, cell_count, edges)
 }
 
 type Pixels = FxHashSet<(i32, i32)>;
@@ -279,7 +792,7 @@ impl ConnectionKey {
     fn new(side: &Edge, corner: &Edge) -> Self {
         Self {
             corner_type: corner.edge_type,
-            distance: side.pos_x.abs_diff(corner.pos_x),
+            distance: usize::from(side.pos_x).abs_diff(usize::from(corner.pos_x)),
         }
     }
 
@@ -692,6 +1205,50 @@ pub fn calc_graph_row_image(
     drawing_pixels: &mut DrawingPixels,
     graph_style: GraphStyle,
 ) -> GraphRowImage {
+    draw_graph_row(
+        Some((commit_pos_x, commit_pos_x)),
+        cell_count,
+        edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    )
+}
+
+/// `commit` is `(cell, color lane)`, or `None` when the commit circle is outside the window.
+fn draw_graph_row(
+    commit: Option<(usize, usize)>,
+    cell_count: usize,
+    edges: &[Edge],
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+) -> GraphRowImage {
+    let pixels = draw_graph_row_pixels(
+        commit,
+        cell_count,
+        edges,
+        image_params,
+        drawing_pixels,
+        graph_style,
+    );
+    let bytes = build_image(
+        &pixels,
+        (image_params.width as usize * cell_count) as u32,
+        image_params.height as u32,
+    );
+    GraphRowImage { bytes, cell_count }
+}
+
+/// RGBA pixels of a row, `cell_count` lanes wide and one row tall.
+fn draw_graph_row_pixels(
+    commit: Option<(usize, usize)>,
+    cell_count: usize,
+    edges: &[Edge],
+    image_params: &ImageParams,
+    drawing_pixels: &mut DrawingPixels,
+    graph_style: GraphStyle,
+) -> Vec<u8> {
     let image_width = (image_params.width as usize * cell_count) as u32;
     let image_height = image_params.height as u32;
 
@@ -708,23 +1265,28 @@ pub fn calc_graph_row_image(
 
     if image_params.antialias {
         let image = antialias::render(
-            commit_pos_x,
+            commit,
             cell_count,
             edges,
             image_params,
             drawing_pixels,
             graph_style,
         );
-        return GraphRowImage {
-            bytes: build_image(&image, image_width, image_height),
-            cell_count,
-        };
+        return image.into_raw();
     }
 
     let mut img_buf = image::ImageBuffer::new(image_width, image_height);
 
     draw_background(&mut img_buf, image_params);
-    draw_commit_circle(&mut img_buf, commit_pos_x, image_params, drawing_pixels);
+    if let Some((commit_cell, commit_color_lane)) = commit {
+        draw_commit_circle(
+            &mut img_buf,
+            commit_cell,
+            commit_color_lane,
+            image_params,
+            drawing_pixels,
+        );
+    }
 
     for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
         for edge in lane_edges {
@@ -743,9 +1305,7 @@ pub fn calc_graph_row_image(
         }
     }
 
-    let bytes = build_image(&img_buf, image_width, image_height);
-
-    GraphRowImage { bytes, cell_count }
+    img_buf.into_raw()
 }
 
 fn draw_background(
@@ -764,11 +1324,12 @@ fn draw_background(
 fn draw_commit_circle(
     img_buf: &mut image::ImageBuffer<image::Rgba<u8>, Vec<u8>>,
     circle_pos_x: usize,
+    color_lane: usize,
     image_params: &ImageParams,
     drawing_pixels: &DrawingPixels,
 ) {
     let x_offset = (circle_pos_x * image_params.width as usize) as i32;
-    let color = image_params.edge_color(circle_pos_x);
+    let color = image_params.edge_color(color_lane);
 
     for (x, y) in &drawing_pixels.circle {
         let x = (*x + x_offset) as u32;
@@ -811,8 +1372,8 @@ fn draw_edge(
         EdgeType::LeftBottom => &drawing_pixels.left_bottom_edge,
     };
 
-    let x_offset = (edge.pos_x * image_params.width as usize) as i32;
-    let color = image_params.edge_color(edge.associated_line_pos_x);
+    let x_offset = (usize::from(edge.pos_x) * image_params.width as usize) as i32;
+    let color = image_params.edge_color(usize::from(edge.associated_line_pos_x));
 
     for (x, y) in pixels {
         let x = (*x + x_offset) as u32;
@@ -845,8 +1406,9 @@ fn draw_connected_edges(
     graph_style: GraphStyle,
 ) {
     for (side, corner) in edge_connections(edges) {
-        let color = image_params.edge_color(side.associated_line_pos_x);
-        let x_offset = (side.pos_x.min(corner.pos_x) * image_params.width as usize) as i32;
+        let color = image_params.edge_color(usize::from(side.associated_line_pos_x));
+        let x_offset = (usize::from(side.pos_x).min(usize::from(corner.pos_x))
+            * image_params.width as usize) as i32;
         let pixels = match graph_style {
             GraphStyle::Angular => {
                 drawing_pixels.diagonal_connection_pixels(side, corner, image_params)
@@ -915,11 +1477,13 @@ fn diagonal_connection(
         EdgeType::RightBottom | EdgeType::LeftBottom
     );
     let start = Point::new(
-        (side.pos_x * image_params.width as usize) as f64 + f64::from(image_params.width) / 2.0,
+        (usize::from(side.pos_x) * image_params.width as usize) as f64
+            + f64::from(image_params.width) / 2.0,
         f64::from(image_params.height) / 2.0,
     );
     let end = Point::new(
-        (corner.pos_x * image_params.width as usize) as f64 + f64::from(image_params.width) / 2.0,
+        (usize::from(corner.pos_x) * image_params.width as usize) as f64
+            + f64::from(image_params.width) / 2.0,
         if turns_up {
             y_offset
         } else {
@@ -961,11 +1525,11 @@ fn curved_connection_points(side: &Edge, corner: &Edge, image_params: &ImagePara
     // Align stroke centers with the existing straight-edge pixel masks.
     let pixel_offset = f64::from(image_params.line_width % 2) / 2.0;
     let center_y = f64::from(image_params.height / 2) + pixel_offset;
-    let start_x = (side.pos_x * image_params.width as usize) as f64
+    let start_x = (usize::from(side.pos_x) * image_params.width as usize) as f64
         + f64::from(image_params.width / 2)
         + 0.5
         + direction * (f64::from(image_params.circle_outer_radius) + 1.0);
-    let end_x = (corner.pos_x * image_params.width as usize) as f64
+    let end_x = (usize::from(corner.pos_x) * image_params.width as usize) as f64
         + f64::from(image_params.width / 2)
         + pixel_offset;
     let end_y = match corner.edge_type {
@@ -1075,6 +1639,21 @@ fn build_image(img_buf: &[u8], image_width: u32, image_height: u32) -> Vec<u8> {
     )
     .unwrap();
     bytes.into_inner()
+}
+
+/// Like `build_image`, with more compression: a column image is encoded once per screen and sent
+/// whole. Measured on 52 rows of 10 lanes: 26-32 KB instead of 45-52 KB, for 3-5 ms more.
+fn build_column_image(img_buf: &[u8], image_width: u32, image_height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    PngEncoder::new_with_quality(&mut bytes, CompressionType::Default, FilterType::Adaptive)
+        .write_image(
+            img_buf,
+            image_width,
+            image_height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    bytes
 }
 
 #[cfg(test)]
@@ -1341,8 +1920,8 @@ mod tests {
             let higher_image = image::load_from_memory(&render(&higher, &mut pixels).bytes)
                 .unwrap()
                 .to_rgba8();
-            let lower_color = params.edge_color(lower[0].associated_line_pos_x);
-            let higher_color = params.edge_color(higher[0].associated_line_pos_x);
+            let lower_color = params.edge_color(usize::from(lower[0].associated_line_pos_x));
+            let higher_color = params.edge_color(usize::from(higher[0].associated_line_pos_x));
             let mut edges = lower;
             edges.extend(higher);
             let combined = render(&edges, &mut pixels);
@@ -1474,8 +2053,8 @@ mod tests {
             }
             // Circle-side endpoints stay at the existing left/right positions.
             for edge in edges.iter().filter(|e| matches!(e.edge_type, Left | Right)) {
-                let center_x =
-                    (edge.pos_x * params.width as usize) as u32 + u32::from(params.width / 2);
+                let center_x = (usize::from(edge.pos_x) * params.width as usize) as u32
+                    + u32::from(params.width / 2);
                 let offset = u32::from(params.circle_outer_radius) + 1;
                 let x = if edge.edge_type == Right {
                     center_x + offset
