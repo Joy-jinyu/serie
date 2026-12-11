@@ -14,7 +14,7 @@ use crate::{
     git::{Commit, CommitHash, Ref, Repository},
     view::{ListRefreshViewContext, RefreshViewContext, UserCommandRefreshViewContext},
     widget::{
-        commit_list::{CommitList, CommitListState},
+        commit_list::{CommitList, CommitListState, ListScroll},
         commit_user_command::{CommitUserCommand, CommitUserCommandState},
     },
 };
@@ -161,8 +161,13 @@ impl<'a> UserCommandView<'a> {
         self.as_mut_list_state().take_graph_width_changed()
     }
 
-    pub fn prepare_graph_uploads(&mut self) {
-        self.as_mut_list_state().ensure_visible_graph_uploaded();
+    pub fn prepare_graph_uploads(&mut self, scroll_width: Option<u16>) {
+        self.as_mut_list_state()
+            .ensure_visible_graph_uploaded(scroll_width);
+    }
+
+    pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
+        self.as_mut_list_state().take_pending_scroll()
     }
 }
 

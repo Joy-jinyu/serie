@@ -188,14 +188,48 @@ impl ImageProtocol {
         matches!(self, ImageProtocol::Iterm2 { tmux: true })
     }
 
-    /// The top-left cell of the tmux pane in the outer terminal, 0-based.
+    /// Where the pane is and whether scrolling it moves the images.
     /// Query again whenever the pane may have moved (start, resize, focus gained).
-    pub fn tmux_pane_origin(&self) -> Option<(u16, u16)> {
+    pub fn pane_info(&self) -> PaneInfo {
+        let enabled = env::var("SERIE_SCROLL_REGION").map_or(true, |v| v != "0");
         match self {
-            ImageProtocol::Iterm2 { tmux: true } => query_tmux_pane_origin(),
-            _ => None,
+            ImageProtocol::Iterm2 { tmux: true } => {
+                let pane = query_tmux_pane();
+                PaneInfo {
+                    tmux_pane_origin: pane.map(|p| p.origin),
+                    scroll_moves_images: enabled && pane.is_some_and(|p| p.scroll_moves_images),
+                }
+            }
+            ImageProtocol::Iterm2 { tmux: false } => PaneInfo {
+                tmux_pane_origin: None,
+                scroll_moves_images: enabled && is_iterm2(),
+            },
+            _ => PaneInfo::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PaneInfo {
+    /// The top-left cell of the tmux pane in the outer terminal, 0-based.
+    pub tmux_pane_origin: Option<(u16, u16)>,
+    /// iTerm2 keeps images in the cells, so scrolling a region moves them with the text
+    /// (`VT100Grid scrollRect:downBy:`). tmux passes the scroll on instead of redrawing the
+    /// region only for a full-width pane or a terminal with left and right margins, and only when
+    /// the window fits the client (`tty_cmd_scrollup` in tmux's tty.c). A redrawn region would
+    /// lose the images. `SERIE_SCROLL_REGION=0` turns it off.
+    pub scroll_moves_images: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TmuxPane {
+    origin: (u16, u16),
+    scroll_moves_images: bool,
+}
+
+fn is_iterm2() -> bool {
+    env::var("TERM_PROGRAM").is_ok_and(|v| v == "iTerm.app")
+        || env::var("LC_TERMINAL").is_ok_and(|v| v == "iTerm2")
 }
 
 // tmux writes passthrough data to the outer terminal immediately, wherever its cursor happens
@@ -217,7 +251,7 @@ fn iterm2_tmux_passthrough(
     }
 }
 
-fn query_tmux_pane_origin() -> Option<(u16, u16)> {
+fn query_tmux_pane() -> Option<TmuxPane> {
     let pane = env::var("TMUX_PANE").ok()?;
     let output = Command::new("tmux")
         .args([
@@ -225,7 +259,7 @@ fn query_tmux_pane_origin() -> Option<(u16, u16)> {
             "-p",
             "-t",
             &pane,
-            "#{pane_left},#{pane_top},#{window_offset_x},#{window_offset_y},#{status},#{status-position}",
+            "#{pane_left},#{pane_top},#{window_offset_x},#{window_offset_y},#{status},#{status-position},#{pane_width},#{client_width},#{window_bigger},#{client_termtype},#{client_termfeatures}",
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -234,14 +268,15 @@ fn query_tmux_pane_origin() -> Option<(u16, u16)> {
     if !output.status.success() {
         return None;
     }
-    parse_tmux_pane_origin(std::str::from_utf8(&output.stdout).ok()?)
+    parse_tmux_pane(std::str::from_utf8(&output.stdout).ok()?)
 }
 
 // Same offsets as tmux uses for its own output: pane position, minus the window offset when the
 // window is larger than the client, plus the status lines when the status bar is at the top.
-fn parse_tmux_pane_origin(s: &str) -> Option<(u16, u16)> {
-    let fields: Vec<&str> = s.trim_end().split(',').collect();
-    let [left, top, offset_x, offset_y, status, status_position] = fields[..] else {
+fn parse_tmux_pane(s: &str) -> Option<TmuxPane> {
+    // The features come last: they are separated by commas too.
+    let fields: Vec<&str> = s.trim_end().splitn(11, ',').collect();
+    let [left, top, offset_x, offset_y, status, status_position, ref rest @ ..] = fields[..] else {
         return None;
     };
     let number = |v: &str| -> Option<u16> {
@@ -261,9 +296,20 @@ fn parse_tmux_pane_origin(s: &str) -> Option<(u16, u16)> {
     } else {
         0
     };
-    let left = number(left)?.saturating_sub(number(offset_x)?);
-    let top = (number(top)? + status_top).saturating_sub(number(offset_y)?);
-    Some((left, top))
+    let origin_left = number(left)?.saturating_sub(number(offset_x)?);
+    let origin_top = (number(top)? + status_top).saturating_sub(number(offset_y)?);
+    let scroll_moves_images = match *rest {
+        [pane_width, client_width, bigger, termtype, features] => {
+            let full_width = number(left)? == 0 && number(pane_width)? >= number(client_width)?;
+            let margins = features.split(',').any(|f| f == "margins");
+            termtype.starts_with("iTerm2") && bigger != "1" && (full_width || margins)
+        }
+        _ => false,
+    };
+    Some(TmuxPane {
+        origin: (origin_left, origin_top),
+        scroll_moves_images,
+    })
 }
 
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
@@ -772,17 +818,35 @@ mod tests {
 
     #[test]
     fn test_parse_tmux_pane_origin() {
-        assert_eq!(parse_tmux_pane_origin("0,0,,,on,bottom\n"), Some((0, 0)));
-        assert_eq!(
-            parse_tmux_pane_origin("81,12,,,on,bottom\n"),
-            Some((81, 12))
-        );
-        assert_eq!(parse_tmux_pane_origin("81,12,,,on,top\n"), Some((81, 13)));
-        assert_eq!(parse_tmux_pane_origin("81,12,,,2,top\n"), Some((81, 14)));
-        assert_eq!(parse_tmux_pane_origin("81,12,,,off,top\n"), Some((81, 12)));
-        assert_eq!(parse_tmux_pane_origin("81,12,10,5,on,top\n"), Some((71, 8)));
-        assert_eq!(parse_tmux_pane_origin(""), None);
-        assert_eq!(parse_tmux_pane_origin("a,0,,,on,bottom"), None);
+        let origin = |s: &str| parse_tmux_pane(s).map(|p| p.origin);
+        assert_eq!(origin("0,0,,,on,bottom\n"), Some((0, 0)));
+        assert_eq!(origin("81,12,,,on,bottom\n"), Some((81, 12)));
+        assert_eq!(origin("81,12,,,on,top\n"), Some((81, 13)));
+        assert_eq!(origin("81,12,,,2,top\n"), Some((81, 14)));
+        assert_eq!(origin("81,12,,,off,top\n"), Some((81, 12)));
+        assert_eq!(origin("81,12,10,5,on,top\n"), Some((71, 8)));
+        assert_eq!(origin(""), None);
+        assert_eq!(origin("a,0,,,on,bottom"), None);
+    }
+
+    #[test]
+    fn test_tmux_passes_scrolling_on_only_when_it_keeps_the_images() {
+        let scrolls = |s: &str| parse_tmux_pane(s).unwrap().scroll_moves_images;
+        let pane = |left: u16, width: u16, bigger: &str, termtype: &str, features: &str| {
+            format!("{left},0,,,on,bottom,{width},214,{bigger},{termtype},{features}\n")
+        };
+        let iterm = "iTerm2 3.5.14";
+        let margins = "256,bpaste,focus,margins,mouse,sync";
+        let no_margins = "256,bpaste,focus,mouse,sync";
+        // A full-width pane scrolls without margins; a split pane needs them.
+        assert!(scrolls(&pane(0, 214, "0", iterm, no_margins)));
+        assert!(!scrolls(&pane(107, 107, "0", iterm, no_margins)));
+        assert!(scrolls(&pane(107, 107, "0", iterm, margins)));
+        // A window larger than the client is redrawn, and only iTerm2 keeps images in cells.
+        assert!(!scrolls(&pane(0, 214, "1", iterm, margins)));
+        assert!(!scrolls(&pane(0, 214, "0", "WezTerm 20240203", margins)));
+        // An older tmux without these fields.
+        assert!(!scrolls("0,0,,,on,bottom\n"));
     }
 
     #[test]

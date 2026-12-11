@@ -47,6 +47,17 @@ pub(super) fn with_app_using<R>(
     image_protocol: ImageProtocol,
     f: impl FnOnce(&mut Session) -> R,
 ) -> R {
+    with_app_configured(repository, request, image_protocol, UiConfig::default(), f)
+}
+
+/// `with_app_using` with the given UI config.
+pub(super) fn with_app_configured<R>(
+    repository: &Repository,
+    request: Option<RefreshRequest>,
+    image_protocol: ImageProtocol,
+    ui_config: UiConfig,
+    f: impl FnOnce(&mut Session) -> R,
+) -> R {
     let graph = calc_graph(repository, None);
     let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
     let graph_image_manager = GraphImageManager::new(
@@ -62,7 +73,7 @@ pub(super) fn with_app_using<R>(
         repository_path: std::path::PathBuf::new(),
         keybind: KeyBind::new(None),
         core_config: CoreConfig::default(),
-        ui_config: UiConfig::default(),
+        ui_config,
         color_theme: ColorTheme::default(),
         image_protocol,
         tmux_pane_origin: Cell::new(None),
@@ -125,7 +136,7 @@ impl Session<'_, '_> {
             .draw(|f| {
                 let [view_area, _] = super::split_app_areas(f.area());
                 app.view.update_layout(view_area);
-                app.view.prepare_graph_uploads();
+                app.view.prepare_graph_uploads(None);
                 app.render(f);
             })
             .unwrap();

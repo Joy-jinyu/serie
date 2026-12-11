@@ -7,7 +7,7 @@ use std::{
 
 use ratatui::{
     backend::Backend,
-    buffer::CellDiffOption,
+    buffer::{Buffer, CellDiffOption},
     crossterm::{
         event::{DisableFocusChange, EnableFocusChange, KeyCode, KeyEvent},
         execute, SynchronizedUpdate,
@@ -33,7 +33,7 @@ use crate::{
     protocol::ImageProtocol,
     search::SearchOptions,
     view::{RefreshViewContext, View},
-    widget::commit_list::{CommitInfo, CommitListState, ListLayout},
+    widget::commit_list::{CommitInfo, CommitListState, ListLayout, ListScroll},
 };
 
 #[derive(Debug, Default)]
@@ -94,7 +94,7 @@ pub struct AppContext {
     pub tmux_pane_origin: Cell<Option<(u16, u16)>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum PendingClear {
     #[default]
     None,
@@ -123,6 +123,10 @@ pub struct App<'a> {
     ref_checks: Option<FxHashSet<String>>,
     /// An event taken from the queue that ended a batch; it is handled after the next frame.
     held_event: Option<AppEvent>,
+    /// Scrolling the terminal moves the graph images along with the text.
+    scroll_moves_images: bool,
+    /// The last frame drawn, kept while `scroll_moves_images` to be scrolled with the terminal.
+    last_frame: Option<Buffer>,
 }
 
 impl<'a> App<'a> {
@@ -176,6 +180,8 @@ impl<'a> App<'a> {
             ec,
             ref_checks,
             held_event: None,
+            scroll_moves_images: false,
+            last_frame: None,
         };
 
         if let Some(warning) = &graph.warning {
@@ -198,7 +204,7 @@ impl App<'_> {
             self.init_with_context(context);
         }
 
-        self.update_tmux_pane_origin();
+        self.update_pane_info();
         self.app_status.pending_clear = PendingClear::Screen;
 
         loop {
@@ -304,11 +310,11 @@ impl App<'_> {
             }
             AppEvent::Resize(w, h) => {
                 let _ = (w, h);
-                self.update_tmux_pane_origin();
+                self.update_pane_info();
             }
             AppEvent::FocusGained => {
                 if self.ctx.image_protocol.redraw_on_focus_gained() {
-                    self.update_tmux_pane_origin();
+                    self.update_pane_info();
                     self.app_status.pending_clear = PendingClear::Screen;
                 }
             }
@@ -431,11 +437,16 @@ impl App<'_> {
         if self.view.take_graph_width_changed() {
             self.app_status.pending_clear = PendingClear::Screen;
         }
-        self.view.prepare_graph_uploads();
+        // The terminal still shows the last frame unless something clears it first.
+        let scroll_width = (self.scroll_moves_images
+            && self.last_frame.is_some()
+            && self.app_status.pending_clear == PendingClear::None)
+            .then_some(area.width);
+        self.view.prepare_graph_uploads(scroll_width);
         Ok(())
     }
 
-    fn draw<B: Backend<Error = io::Error>>(
+    fn draw<B: Backend<Error = io::Error> + Write>(
         &mut self,
         terminal: &mut Terminal<B>,
     ) -> Result<(), std::io::Error> {
@@ -449,8 +460,46 @@ impl App<'_> {
             }
         }
         self.app_status.pending_clear = PendingClear::None;
+        if let Some(scroll) = self.view.take_list_scroll() {
+            self.scroll_list(terminal, scroll)?;
+        }
         self.flush_pending_graph_uploads()?;
-        terminal.draw(|f| self.render(f))?;
+        let frame = terminal.draw(|f| self.render(f))?;
+        if self.scroll_moves_images {
+            match &mut self.last_frame {
+                Some(last) => last.clone_from(frame.buffer),
+                None => self.last_frame = Some(frame.buffer.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Scrolls the list rows on the terminal, and the last frame with them, so the next diff
+    /// writes only what scrolled in and what changed.
+    fn scroll_list<B: Backend<Error = io::Error> + Write>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        scroll: ListScroll,
+    ) -> Result<(), std::io::Error> {
+        let Some(mut shifted) = self.last_frame.take() else {
+            return Ok(());
+        };
+        let ListScroll { top, bottom, delta } = scroll;
+        let command = if delta > 0 { 'S' } else { 'T' };
+        // Resetting the region ends it: tmux holds lines scrolled up (`CSI S`) until something
+        // flushes them, while the images it passes through are written at once.
+        write!(
+            terminal.backend_mut(),
+            "\x1b[{};{}r\x1b[{}{command}\x1b[r",
+            top + 1,
+            bottom,
+            delta.unsigned_abs()
+        )?;
+        scroll_rows(&mut shifted, top, bottom, delta);
+        // The diff compares with the previous buffer, which only a swap can replace.
+        terminal.swap_buffers();
+        *terminal.current_buffer_mut() = shifted;
+        terminal.swap_buffers();
         Ok(())
     }
 
@@ -629,6 +678,26 @@ pub fn set_focus_reporting(image_protocol: &ImageProtocol, enabled: bool) {
     };
 }
 
+/// Moves rows `top..bottom` of `buf` up by `delta` (down when negative), like a terminal scrolling
+/// that region: rows moved in are blank.
+fn scroll_rows(buf: &mut Buffer, top: u16, bottom: u16, delta: isize) {
+    let width = buf.area.width as usize;
+    let rows = &mut buf.content[top as usize * width..bottom as usize * width];
+    let moved = (delta.unsigned_abs() * width).min(rows.len());
+    if delta > 0 {
+        rows.rotate_left(moved);
+        let len = rows.len();
+        rows[len - moved..].iter_mut().for_each(|cell| {
+            cell.reset();
+        });
+    } else {
+        rows.rotate_right(moved);
+        rows[..moved].iter_mut().for_each(|cell| {
+            cell.reset();
+        });
+    }
+}
+
 fn clear_fullscreen<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
     // Terminal::clear queries the cursor position, competing with our input thread.
     // A fullscreen redraw positions the cursor itself, so only clear the screen and
@@ -644,9 +713,13 @@ impl App<'_> {
         self.app_status.view_area = view_area;
     }
 
-    fn update_tmux_pane_origin(&self) {
-        let origin = self.ctx.image_protocol.tmux_pane_origin();
-        self.ctx.tmux_pane_origin.set(origin);
+    fn update_pane_info(&mut self) {
+        let info = self.ctx.image_protocol.pane_info();
+        self.ctx.tmux_pane_origin.set(info.tmux_pane_origin);
+        self.scroll_moves_images = info.scroll_moves_images;
+        if !info.scroll_moves_images {
+            self.last_frame = None;
+        }
     }
 
     fn clear_view_image_area<B: Backend<Error = io::Error>>(
@@ -1176,6 +1249,10 @@ mod events_tests;
 #[cfg(test)]
 #[path = "tests/app_detail_redraw.rs"]
 mod detail_redraw_tests;
+
+#[cfg(test)]
+#[path = "tests/app_scroll_region.rs"]
+mod scroll_region_tests;
 
 #[cfg(test)]
 mod tests {

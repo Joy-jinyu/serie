@@ -329,7 +329,7 @@ fn render(view: &mut View, terminal: &mut Terminal<TestBackend>) -> Vec<String> 
     terminal
         .draw(|f| {
             view.update_layout(f.area());
-            view.prepare_graph_uploads();
+            view.prepare_graph_uploads(None);
             view.render(f, f.area());
         })
         .unwrap();
