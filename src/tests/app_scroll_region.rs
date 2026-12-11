@@ -329,9 +329,15 @@ fn a_resize_while_drawing_a_scroll_redraws_everything_next() -> TestResult {
 }
 
 /// Waits for events like the app loop does; with none queued this is the idle timeout. Without
-/// a pieced column the app would wait for an event forever.
+/// a pieced column the app would wait for an event forever. An event sent long after the timeout
+/// ends the wait anyway, so a missing timeout fails the test instead of hanging it.
 fn idle(s: &mut Session) {
     assert!(s.app.view.graph_pieced());
+    let tx = s.ec.sender();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        tx.send(AppEvent::ClearStatusLine);
+    });
     assert!(s.app.handle_pending_events().unwrap().is_none());
 }
 
@@ -358,6 +364,10 @@ fn stopping_sends_the_pieced_column_as_one_image() -> TestResult {
             press(s, KeyCode::Char('j'), NONE);
             frame(s, &mut terminal, &mut screen);
         }
+        // Moving within the screen before the column is sent again keeps it pieced.
+        press(s, KeyCode::Char('k'), NONE);
+        let out = frame(s, &mut terminal, &mut screen);
+        assert_eq!((out.images.len(), out.scrolls.len()), (0, 0));
         assert!(s.app.view.graph_pieced());
         let before = screen.cells.clone();
         idle(s);
