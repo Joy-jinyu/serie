@@ -11,7 +11,7 @@ use super::{
     clear_fullscreen,
     detail_redraw_tests::{
         build_linear_repository, differing_cells, frame, press, FrameOutput, RecordingBackend,
-        Screen, Shown, HEIGHT, TERM_HEIGHT,
+        Screen, Shown, HEIGHT, RESIZE_AT, TERM_HEIGHT,
     },
     refs_list_tests::{with_app_configured, with_app_using, Session, TestResult},
 };
@@ -291,6 +291,36 @@ fn a_resize_after_planning_a_scroll_redraws_everything() -> TestResult {
         s.app.draw(&mut terminal)?;
         let out = screen.apply(&terminal.backend().take_output());
         assert_eq!(out.scrolls, vec![]);
+        assert_eq!(differing_rows_within(s, &screen, 20), Vec::<usize>::new());
+        TERM_HEIGHT.set(HEIGHT);
+        Ok::<_, std::io::Error>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_resize_while_drawing_a_scroll_redraws_everything_next() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_linear_repository(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app_using(&repository, None, ITERM2, |s| {
+        s.app.scroll_moves_images = true;
+        TERM_HEIGHT.set(HEIGHT);
+        let mut terminal = Terminal::new(RecordingBackend::new()).unwrap();
+        let mut screen = Screen::new(ITERM2);
+        frame(s, &mut terminal, &mut screen);
+        for _ in 0..LIST_ROWS {
+            press(s, KeyCode::Char('j'), NONE);
+        }
+        s.app.prepare_render(&mut terminal)?;
+        // The draw checks the size twice before scrolling; the frame's own resize sees it shrunk.
+        RESIZE_AT.set(Some((3, 20)));
+        s.app.draw(&mut terminal)?;
+        screen.apply(&terminal.backend().take_output());
+        assert_eq!(TERM_HEIGHT.get(), 20);
+        assert!(s.app.handle_app_event(AppEvent::Resize(80, 20))?.is_none());
+        frame(s, &mut terminal, &mut screen);
         assert_eq!(differing_rows_within(s, &screen, 20), Vec::<usize>::new());
         TERM_HEIGHT.set(HEIGHT);
         Ok::<_, std::io::Error>(())

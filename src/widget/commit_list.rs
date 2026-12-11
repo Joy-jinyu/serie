@@ -1197,7 +1197,10 @@ impl CommitList<'_> {
             GraphPaint::Full => (0, area.height),
             GraphPaint::Rows { start, len } => (start as u16, len as u16),
         };
-        if let Some(column) = manager.column_image().filter(|_| tall && len > 0) {
+        if let Some(column) = manager
+            .column_image()
+            .filter(|_| tall && len > 0 && start < area.height)
+        {
             let rows = Rect {
                 y: area.y + start,
                 height: len.min(area.height.saturating_sub(start)),

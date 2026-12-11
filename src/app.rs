@@ -477,6 +477,10 @@ impl App<'_> {
         }
         self.flush_pending_graph_uploads()?;
         let frame = terminal.draw(|f| self.render(f))?;
+        if frame.area != area {
+            // It resized after all, clearing what this frame did not draw: draw it all next.
+            self.app_status.pending_clear = PendingClear::Screen;
+        }
         if self.scroll_moves_images {
             match &mut self.last_frame {
                 Some(last) => last.clone_from(frame.buffer),

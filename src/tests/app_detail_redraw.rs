@@ -33,6 +33,8 @@ pub(super) const HEIGHT: u16 = 30;
 thread_local! {
     /// The terminal height the backend reports; the model screen stays `HEIGHT` rows.
     pub(super) static TERM_HEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(HEIGHT) };
+    /// `(n, height)`: the `n`th size query from now reports `height`, and every later one too.
+    pub(super) static RESIZE_AT: std::cell::Cell<Option<(u32, u16)>> = const { std::cell::Cell::new(None) };
 }
 /// The view is 28 rows over the 2 status rows; the detail panel takes its last 20 rows.
 const LIST_ROWS: u16 = 8;
@@ -120,6 +122,14 @@ impl Backend for RecordingBackend {
     }
 
     fn size(&self) -> std::io::Result<Size> {
+        if let Some((n, height)) = RESIZE_AT.get() {
+            if n <= 1 {
+                TERM_HEIGHT.set(height);
+                RESIZE_AT.set(None);
+            } else {
+                RESIZE_AT.set(Some((n - 1, height)));
+            }
+        }
         Ok(Size::new(WIDTH, TERM_HEIGHT.get()))
     }
 
