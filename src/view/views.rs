@@ -12,7 +12,7 @@ use crate::{
         detail::DetailView, help::HelpView, list::ListView, refs::RefsView,
         user_command::UserCommandView,
     },
-    widget::commit_list::{CommitListState, SearchRefreshContext},
+    widget::commit_list::{CommitListState, ListScroll, SearchRefreshContext},
 };
 
 #[derive(Debug, Default)]
@@ -70,14 +70,25 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn prepare_graph_uploads(&mut self) {
+    /// `scroll_width`: see `CommitListState::ensure_visible_graph_uploaded`.
+    pub fn prepare_graph_uploads(&mut self, scroll_width: Option<u16>) {
         match self {
             View::Default => {}
-            View::List(view) => view.prepare_graph_uploads(),
-            View::Detail(view) => view.prepare_graph_uploads(),
-            View::UserCommand(view) => view.prepare_graph_uploads(),
-            View::Refs(view) => view.prepare_graph_uploads(),
+            View::List(view) => view.prepare_graph_uploads(scroll_width),
+            View::Detail(view) => view.prepare_graph_uploads(scroll_width),
+            View::UserCommand(view) => view.prepare_graph_uploads(scroll_width),
+            View::Refs(view) => view.prepare_graph_uploads(scroll_width),
             View::Help(_) => {}
+        }
+    }
+
+    pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
+        match self {
+            View::Default | View::Help(_) => None,
+            View::List(view) => view.take_list_scroll(),
+            View::Detail(view) => view.take_list_scroll(),
+            View::UserCommand(view) => view.take_list_scroll(),
+            View::Refs(view) => view.take_list_scroll(),
         }
     }
 

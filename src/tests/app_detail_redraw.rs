@@ -1,4 +1,5 @@
 //! Opening and closing the commit detail writes only the rows the panel covers.
+//! The terminal model here is shared with the scrolling tests.
 
 use std::{
     cell::RefCell,
@@ -26,8 +27,15 @@ use crate::{
     test_support::git::GitRepository,
 };
 
-const WIDTH: u16 = 80;
-const HEIGHT: u16 = 30;
+pub(super) const WIDTH: u16 = 80;
+pub(super) const HEIGHT: u16 = 30;
+
+thread_local! {
+    /// The terminal height the backend reports; the model screen stays `HEIGHT` rows.
+    pub(super) static TERM_HEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(HEIGHT) };
+    /// `(n, height)`: the `n`th size query from now reports `height`, and every later one too.
+    pub(super) static RESIZE_AT: std::cell::Cell<Option<(u32, u16)>> = const { std::cell::Cell::new(None) };
+}
 /// The view is 28 rows over the 2 status rows; the detail panel takes its last 20 rows.
 const LIST_ROWS: u16 = 8;
 const VIEW_ROWS: u16 = 28;
@@ -47,14 +55,14 @@ impl Write for SharedBytes {
 }
 
 /// Records the bytes a real terminal of a fixed size receives.
-struct RecordingBackend {
+pub(super) struct RecordingBackend {
     output: SharedBytes,
     bytes: CrosstermBackend<SharedBytes>,
     cursor: Position,
 }
 
 impl RecordingBackend {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let output = SharedBytes::default();
         RecordingBackend {
             bytes: CrosstermBackend::new(output.clone()),
@@ -63,8 +71,18 @@ impl RecordingBackend {
         }
     }
 
-    fn take_output(&self) -> Vec<u8> {
+    pub(super) fn take_output(&self) -> Vec<u8> {
         std::mem::take(&mut self.output.0.borrow_mut())
+    }
+}
+
+impl Write for RecordingBackend {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Write::flush(&mut self.bytes)
     }
 }
 
@@ -104,12 +122,20 @@ impl Backend for RecordingBackend {
     }
 
     fn size(&self) -> std::io::Result<Size> {
-        Ok(Size::new(WIDTH, HEIGHT))
+        if let Some((n, height)) = RESIZE_AT.get() {
+            if n <= 1 {
+                TERM_HEIGHT.set(height);
+                RESIZE_AT.set(None);
+            } else {
+                RESIZE_AT.set(Some((n - 1, height)));
+            }
+        }
+        Ok(Size::new(WIDTH, TERM_HEIGHT.get()))
     }
 
     fn window_size(&mut self) -> std::io::Result<WindowSize> {
         Ok(WindowSize {
-            columns_rows: Size::new(WIDTH, HEIGHT),
+            columns_rows: Size::new(WIDTH, TERM_HEIGHT.get()),
             pixels: Size::default(),
         })
     }
@@ -121,38 +147,44 @@ impl Backend for RecordingBackend {
 
 /// What a terminal cell shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Shown {
+pub(super) enum Shown {
     Text(char),
-    /// A part of an image: the image's hash and the cell's offset in it.
-    Image(u64, u16, u16),
+    /// A part of an image: the hash of the pixels it shows. A fully transparent part shows the
+    /// background, so it is a blank `Text(' ')`.
+    Image(u64),
 }
 
 /// An image a frame placed: its top-left cell and its size in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Placed {
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
+pub(super) struct Placed {
+    pub(super) x: u16,
+    pub(super) y: u16,
+    pub(super) width: u16,
+    pub(super) height: u16,
 }
 
 /// A terminal showing images. An image covers `width` x `height` cells from the cursor. With
 /// iTerm2 it replaces their text, and text written later replaces that part of the image. Kitty
 /// draws images over the text, which stays and shows through, so only the text is kept for it.
-struct Screen {
-    cells: Vec<Vec<Shown>>,
+/// Scrolling a region moves image parts with the text, as iTerm2 does.
+pub(super) struct Screen {
+    pub(super) cells: Vec<Vec<Shown>>,
     cursor: (u16, u16),
     saved: (u16, u16),
+    /// Scroll region rows `top..bottom`.
+    pub(super) region: (u16, u16),
     images_replace_text: bool,
 }
 
 /// What one frame sent to the terminal.
 #[derive(Debug, Default)]
-struct FrameOutput {
-    cleared_screen: bool,
-    images: Vec<Placed>,
+pub(super) struct FrameOutput {
+    pub(super) cleared_screen: bool,
+    pub(super) images: Vec<Placed>,
     /// Cells text was written to, in order.
-    text: Vec<(u16, u16)>,
+    pub(super) text: Vec<(u16, u16)>,
+    /// Each scroll: the region rows and the lines, up when positive.
+    pub(super) scrolls: Vec<(u16, u16, i32)>,
 }
 
 impl FrameOutput {
@@ -175,10 +207,41 @@ impl FrameOutput {
     }
 }
 
-fn hash(s: &str) -> u64 {
+fn hash(s: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The parts of a base64 PNG that a `width` x `height` cell image shows, row by row.
+fn image_parts(base64: &str, width: u16, height: u16) -> Vec<Vec<Shown>> {
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(base64)
+        .unwrap();
+    let image = image::load_from_memory(&png).unwrap().to_rgba8();
+    let (cell_w, cell_h) = (image.width() / width as u32, image.height() / height as u32);
+    assert_eq!(
+        (cell_w * width as u32, cell_h * height as u32),
+        image.dimensions()
+    );
+    (0..height as u32)
+        .map(|row| {
+            (0..width as u32)
+                .map(|col| {
+                    let pixels: Vec<[u8; 4]> = (0..cell_h)
+                        .flat_map(|y| (0..cell_w).map(move |x| (x, y)))
+                        .map(|(x, y)| image.get_pixel(col * cell_w + x, row * cell_h + y).0)
+                        .collect();
+                    if pixels.iter().all(|p| p[3] == 0) {
+                        Shown::Text(' ')
+                    } else {
+                        Shown::Image(hash(&pixels))
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// `key=value` from an image's parameters, separated by `;` or `,`.
@@ -191,21 +254,25 @@ fn param(params: &str, key: &str) -> u16 {
 }
 
 impl Screen {
-    fn new(protocol: ImageProtocol) -> Self {
+    pub(super) fn new(protocol: ImageProtocol) -> Self {
         Screen {
             cells: vec![vec![Shown::Text(' '); WIDTH as usize]; HEIGHT as usize],
             cursor: (0, 0),
             saved: (0, 0),
+            region: (0, HEIGHT),
             images_replace_text: matches!(protocol, ImageProtocol::Iterm2 { .. }),
         }
     }
 
-    fn place(&mut self, id: u64, width: u16, height: u16, out: &mut FrameOutput) {
+    fn place(&mut self, base64: &str, width: u16, height: u16, out: &mut FrameOutput) {
         let (x, y) = self.cursor;
-        let covered = if self.images_replace_text { height } else { 0 };
-        for dy in 0..covered.min(HEIGHT - y) {
-            for dx in 0..width.min(WIDTH - x) {
-                self.cells[(y + dy) as usize][(x + dx) as usize] = Shown::Image(id, dx, dy);
+        if self.images_replace_text {
+            let parts = image_parts(base64, width, height);
+            for dy in 0..height.min(HEIGHT - y) {
+                for dx in 0..width.min(WIDTH - x) {
+                    self.cells[(y + dy) as usize][(x + dx) as usize] =
+                        parts[dy as usize][dx as usize].clone();
+                }
             }
         }
         out.images.push(Placed {
@@ -216,8 +283,25 @@ impl Screen {
         });
     }
 
+    /// Scrolls the region `lines` up (down when negative); the rows moved in are blank.
+    fn scroll(&mut self, lines: i32, out: &mut FrameOutput) {
+        let (top, bottom) = self.region;
+        let rows = &mut self.cells[top as usize..bottom as usize];
+        let n = (lines.unsigned_abs() as usize).min(rows.len());
+        let blank = vec![Shown::Text(' '); WIDTH as usize];
+        if lines > 0 {
+            rows.rotate_left(n);
+            let len = rows.len();
+            rows[len - n..].fill(blank);
+        } else {
+            rows.rotate_right(n);
+            rows[..n].fill(blank);
+        }
+        out.scrolls.push((top, bottom, lines));
+    }
+
     /// Applies the bytes of one frame.
-    fn apply(&mut self, bytes: &[u8]) -> FrameOutput {
+    pub(super) fn apply(&mut self, bytes: &[u8]) -> FrameOutput {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         let mut out = FrameOutput::default();
         // A kitty image is sent in chunks; it is placed once its last chunk arrives.
@@ -251,6 +335,17 @@ impl Screen {
                         self.cells = Screen::new(ImageProtocol::Kitty).cells;
                         out.cleared_screen = true;
                     }
+                    "r" => {
+                        self.region = match params.split_once(';') {
+                            Some((top, bottom)) => {
+                                (top.parse::<u16>().unwrap() - 1, bottom.parse().unwrap())
+                            }
+                            None => (0, HEIGHT),
+                        };
+                        self.cursor = (0, 0);
+                    }
+                    "S" => self.scroll(params.parse().unwrap_or(1), &mut out),
+                    "T" => self.scroll(-params.parse().unwrap_or(1), &mut out),
                     _ => {}
                 }
                 rest = &csi[end + 1..];
@@ -258,9 +353,9 @@ impl Screen {
                 let end = osc.find('\x07').unwrap();
                 let body = &osc[..end];
                 if let Some(params) = body.strip_prefix("1337;File=") {
-                    let (params, _) = params.split_once(':').unwrap();
+                    let (params, data) = params.split_once(':').unwrap();
                     let (width, height) = (param(params, "width"), param(params, "height"));
-                    self.place(hash(body), width, height, &mut out);
+                    self.place(data, width, height, &mut out);
                 }
                 rest = &osc[end + 1..];
             } else if let Some(apc) = seq.strip_prefix("_G") {
@@ -273,8 +368,8 @@ impl Screen {
                 if let Some((data, width, height)) = kitty.as_mut() {
                     data.push_str(payload);
                     if params.contains("m=0") {
-                        let (id, width, height) = (hash(data), *width, *height);
-                        self.place(id, width, height, &mut out);
+                        let (data, width, height) = (data.clone(), *width, *height);
+                        self.place(&data, width, height, &mut out);
                         self.cursor.0 += width;
                         kitty = None;
                     }
@@ -294,7 +389,7 @@ impl Screen {
     }
 }
 
-fn build_linear_repository(path: &std::path::Path) {
+pub(super) fn build_linear_repository(path: &std::path::Path) {
     let git = GitRepository::new(path);
     git.init();
     for i in 0..60 {
@@ -303,7 +398,7 @@ fn build_linear_repository(path: &std::path::Path) {
     }
 }
 
-fn press(s: &mut Session, code: KeyCode, modifiers: KeyModifiers) {
+pub(super) fn press(s: &mut Session, code: KeyCode, modifiers: KeyModifiers) {
     let mut next = Some(AppEvent::Key(KeyEvent::new(code, modifiers)));
     while let Some(event) = next {
         assert!(s.app.handle_app_event(event).unwrap().is_none());
@@ -312,7 +407,7 @@ fn press(s: &mut Session, code: KeyCode, modifiers: KeyModifiers) {
 }
 
 /// Draws one frame like the app loop does and applies what it sent to `screen`.
-fn frame(
+pub(super) fn frame(
     s: &mut Session,
     terminal: &mut Terminal<RecordingBackend>,
     screen: &mut Screen,
@@ -332,7 +427,7 @@ fn fully_redrawn_screen(s: &mut Session, protocol: ImageProtocol) -> Vec<Vec<Sho
 }
 
 /// The cells where `actual` differs from `expected`, as `(x, y, actual, expected)`.
-fn differing_cells(
+pub(super) fn differing_cells(
     actual: &[Vec<Shown>],
     expected: &[Vec<Shown>],
 ) -> Vec<(usize, usize, Shown, Shown)> {

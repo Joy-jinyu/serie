@@ -331,6 +331,42 @@ pub struct CommitListState<'a> {
     graph_lo: usize,
     graph_pinned: bool,
     graph_width_changed: bool,
+
+    /// What the last render left in the list area, so a later frame can scroll it.
+    screen: Option<ListScreen>,
+    /// Which graph rows this frame draws; set with the graph uploads.
+    graph_paint: GraphPaint,
+    /// The scroll the terminal does before this frame, taken by the app.
+    pending_scroll: Option<ListScroll>,
+}
+
+/// The list area the last render drew, and what decides its graph images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListScreen {
+    area: Rect,
+    offset: usize,
+    rows: usize,
+    window: Option<RowWindow>,
+    pinned: bool,
+    graph_width: u16,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum GraphPaint {
+    /// Every visible row, as one image.
+    #[default]
+    Full,
+    /// Rows `start..start + len` only. The terminal still shows the others, moved there by
+    /// scrolling.
+    Rows { start: usize, len: usize },
+}
+
+/// Terminal rows `top..bottom`, scrolled `delta` lines up (down when negative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListScroll {
+    pub top: u16,
+    pub bottom: u16,
+    pub delta: isize,
 }
 
 impl<'a> CommitListState<'a> {
@@ -373,6 +409,9 @@ impl<'a> CommitListState<'a> {
             graph_lo: 0,
             graph_pinned: false,
             graph_width_changed: false,
+            screen: None,
+            graph_paint: GraphPaint::Full,
+            pending_scroll: None,
         }
     }
 
@@ -512,12 +551,20 @@ impl<'a> CommitListState<'a> {
         }
     }
 
-    pub fn ensure_visible_graph_uploaded(&mut self) {
+    /// `scroll_width` is the terminal width when the terminal still shows the last frame and
+    /// scrolling moves its images. A list area that wide whose rows moved is then scrolled,
+    /// and only the rows it brings in get an image.
+    pub fn ensure_visible_graph_uploaded(&mut self, scroll_width: Option<u16>) {
         let visible = self.commits.iter().skip(self.offset).take(self.height);
         if self.graph_image_manager.draws_tall_images() {
             let rows: Vec<CommitHash> = visible.map(|c| c.commit.commit_hash.clone()).collect();
+            self.graph_paint = self.plan_graph_paint(scroll_width, rows.len());
+            let rows = match self.graph_paint {
+                GraphPaint::Full => &rows[..],
+                GraphPaint::Rows { start, len } => &rows[start..start + len],
+            };
             if !rows.is_empty() {
-                self.graph_image_manager.ensure_column(&rows);
+                self.graph_image_manager.ensure_column(rows);
             }
             return;
         }
@@ -525,6 +572,41 @@ impl<'a> CommitListState<'a> {
             self.graph_image_manager
                 .ensure_uploaded(&commit_info.commit.commit_hash);
         });
+    }
+
+    fn plan_graph_paint(&mut self, scroll_width: Option<u16>, rows: usize) -> GraphPaint {
+        self.pending_scroll = None;
+        let unchanged = |screen: &ListScreen| {
+            Some(screen.area.width) == scroll_width
+                && screen.area.x == 0
+                && screen.area.height as usize == self.height
+                && screen.rows == rows
+                && screen.window == self.graph_window()
+                && screen.pinned == self.graph_pinned
+                && screen.graph_width == self.graph_plan.graph_width
+        };
+        let Some(screen) = self.screen.filter(unchanged) else {
+            return GraphPaint::Full;
+        };
+        let delta = self.offset as isize - screen.offset as isize;
+        let moved = delta.unsigned_abs();
+        if moved >= rows {
+            return GraphPaint::Full;
+        }
+        if delta != 0 {
+            self.pending_scroll = Some(ListScroll {
+                top: screen.area.top(),
+                bottom: screen.area.bottom(),
+                delta,
+            });
+        }
+        let start = if delta > 0 { rows - moved } else { 0 };
+        GraphPaint::Rows { start, len: moved }
+    }
+
+    /// The scroll planned with the graph uploads, which must reach the terminal before the frame.
+    pub fn take_pending_scroll(&mut self) -> Option<ListScroll> {
+        self.pending_scroll.take()
     }
 
     pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
@@ -1042,6 +1124,14 @@ impl<'a> StatefulWidget for CommitList<'a> {
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
         self.update_state(area, state);
+        state.screen = Some(ListScreen {
+            area,
+            offset: state.offset,
+            rows: state.total.saturating_sub(state.offset).min(state.height),
+            window: state.graph_window(),
+            pinned: state.graph_pinned,
+            graph_width: state.graph_plan.graph_width,
+        });
 
         let constraints = calc_cell_widths(
             area.width,
@@ -1102,13 +1192,38 @@ impl CommitList<'_> {
         let image_width = area.right().saturating_sub(1).saturating_sub(image_left);
         let tmux_pane_origin = self.ctx.tmux_pane_origin.get();
         let manager = &state.graph_image_manager;
-        if let Some(column) = manager.column_image() {
-            if let Some(trunk) = manager.trunk_column_image().filter(|_| pinned) {
-                draw_tall_image(buf, trunk, area.left(), trunk_width, area, tmux_pane_origin);
-            }
-            draw_tall_image(buf, column, image_left, image_width, area, tmux_pane_origin);
-        }
         let tall = manager.draws_tall_images();
+        let (start, len) = match state.graph_paint {
+            GraphPaint::Full => (0, area.height),
+            GraphPaint::Rows { start, len } => (start as u16, len as u16),
+        };
+        if let Some(column) = manager
+            .column_image()
+            .filter(|_| tall && len > 0 && start < area.height)
+        {
+            let rows = Rect {
+                y: area.y + start,
+                height: len.min(area.height.saturating_sub(start)),
+                ..area
+            };
+            if let Some(trunk) = manager.trunk_column_image().filter(|_| pinned) {
+                draw_tall_image(buf, trunk, area.left(), trunk_width, rows, tmux_pane_origin);
+            }
+            draw_tall_image(buf, column, image_left, image_width, rows, tmux_pane_origin);
+        }
+        if tall && state.graph_paint != GraphPaint::Full {
+            // The images the scroll moved stay; writing these cells would erase them.
+            let kept = (area.top()..area.bottom())
+                .filter(|y| !(start..start + len).contains(&(y - area.top())));
+            for y in kept {
+                let trunk = area.left()..area.left() + if pinned { trunk_width } else { 0 };
+                for x in trunk.chain(image_left..image_left + image_width) {
+                    buf[(x, y)]
+                        .set_symbol("")
+                        .set_diff_option(CellDiffOption::Skip);
+                }
+            }
+        }
         self.rendering_commit_info_iter(state)
             .for_each(|(i, commit_info)| {
                 let y = area.top() + i as u16;
@@ -1749,7 +1864,7 @@ mod tests {
             ImageProtocol::KittyUnicode { tmux: true },
         ] {
             with_commit_list_state_and_protocol(&subjects, &[], image_protocol, |state| {
-                state.ensure_visible_graph_uploaded();
+                state.ensure_visible_graph_uploaded(None);
                 let ctx = Rc::new(AppContext {
                     repository_path: PathBuf::from("."),
                     keybind: KeyBind::new(None),
@@ -1865,7 +1980,7 @@ mod tests {
                 tmux_pane_origin: Cell::new(None),
             });
             state.update_list_width(w);
-            state.ensure_visible_graph_uploaded();
+            state.ensure_visible_graph_uploaded(None);
             let area = Rect::new(0, 0, w, 11);
             let mut before = Buffer::empty(area);
             CommitList::new(ctx.clone()).render(area, &mut before, state);
@@ -1926,7 +2041,7 @@ mod tests {
             // Moving within the screen sends nothing for the graph; a changed cell next to the
             // image still is.
             select_row(state, 7, w);
-            state.ensure_visible_graph_uploaded();
+            state.ensure_visible_graph_uploaded(None);
             let mut after = Buffer::empty(area);
             CommitList::new(ctx).render(area, &mut after, state);
             let graph_width = state.graph_area_cell_width();
@@ -1950,7 +2065,7 @@ mod tests {
             let ctx = tmux_ctx();
             let column = |state: &mut CommitListState, w: u16| {
                 state.update_list_width(w);
-                state.ensure_visible_graph_uploaded();
+                state.ensure_visible_graph_uploaded(None);
                 let area = Rect::new(0, 0, w, 11);
                 let mut buf = Buffer::empty(area);
                 CommitList::new(ctx.clone()).render(area, &mut buf, state);
@@ -1972,7 +2087,7 @@ mod tests {
             let area = Rect::new(0, 0, w, 15);
             state.reset_height(15);
             state.update_list_width(w);
-            state.ensure_visible_graph_uploaded();
+            state.ensure_visible_graph_uploaded(None);
             let mut buf = Buffer::empty(area);
             CommitList::new(ctx).render(area, &mut buf, state);
             assert!(buf[(1, 0)].symbol().contains("height=11;"));
@@ -2030,7 +2145,7 @@ mod tests {
     #[test]
     fn test_untruncated_graph_keeps_row_images() {
         with_fan_out_state(6, ImageProtocol::Kitty, |state| {
-            state.ensure_visible_graph_uploaded();
+            state.ensure_visible_graph_uploaded(None);
             let original = graph_image_symbols(state);
 
             state.update_list_width(200);
@@ -2042,7 +2157,7 @@ mod tests {
                     graph_width: 17,
                 }
             );
-            state.ensure_visible_graph_uploaded();
+            state.ensure_visible_graph_uploaded(None);
             assert_eq!(graph_image_symbols(state), original);
         });
     }
@@ -2112,7 +2227,7 @@ mod tests {
                 tmux_pane_origin: Cell::new(Some((0, 0))),
             });
             let render = |state: &mut CommitListState, height: u16| {
-                state.ensure_visible_graph_uploaded();
+                state.ensure_visible_graph_uploaded(None);
                 let area = Rect::new(0, 0, w, height);
                 let mut buf = Buffer::empty(area);
                 CommitList::new(ctx.clone()).render(area, &mut buf, state);
@@ -2200,7 +2315,7 @@ mod tests {
             state.layout.max_lanes = 4;
             let ctx = tmux_ctx();
             let render = |state: &mut CommitListState| {
-                state.ensure_visible_graph_uploaded();
+                state.ensure_visible_graph_uploaded(None);
                 let area = Rect::new(0, 0, w, 3);
                 let mut buf = Buffer::empty(area);
                 CommitList::new(ctx.clone()).render(area, &mut buf, state);
@@ -2236,7 +2351,7 @@ mod tests {
         with_fan_out_state(10, ImageProtocol::Iterm2 { tmux: true }, |state| {
             let ctx = tmux_ctx();
             let graph_cells = |state: &mut CommitListState, w: u16, height: u16| {
-                state.ensure_visible_graph_uploaded();
+                state.ensure_visible_graph_uploaded(None);
                 let area = Rect::new(0, 0, w, height);
                 let mut buf = Buffer::empty(area);
                 CommitList::new(ctx.clone()).render(area, &mut buf, state);
