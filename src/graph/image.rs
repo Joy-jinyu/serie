@@ -46,6 +46,10 @@ pub struct GraphImageManager<'a> {
     /// The visible rows drawn as one image, keyed by those rows.
     column: Option<(Vec<CommitHash>, PreparedImage)>,
     trunk_column: Option<(Vec<CommitHash>, PreparedImage)>,
+    column_rows: PackedRows,
+    trunk_column_rows: PackedRows,
+    /// `None` once the drawings have more colors than a palette holds.
+    column_palette: Option<ColumnPalette>,
     image_ids: FxHashSet<u32>,
     pending_uploads: Vec<String>,
 
@@ -81,6 +85,9 @@ impl<'a> GraphImageManager<'a> {
             trunk_image_map: FxHashMap::default(),
             column: None,
             trunk_column: None,
+            column_rows: PackedRows::default(),
+            trunk_column_rows: PackedRows::default(),
+            column_palette: Some(ColumnPalette::default()),
             image_ids: FxHashSet::default(),
             pending_uploads: Vec::default(),
             graph,
@@ -146,7 +153,7 @@ impl<'a> GraphImageManager<'a> {
     /// selection within a screen leaves their cells unchanged.
     pub fn ensure_column(&mut self, rows: &[CommitHash]) {
         if self.column.as_ref().is_none_or(|(key, _)| key != rows) {
-            let image = self.prepare_column_image(rows, self.window);
+            let image = self.prepare_column_image(rows, false);
             self.column = Some((rows.to_vec(), image));
         }
         if self.pin_trunk
@@ -155,7 +162,7 @@ impl<'a> GraphImageManager<'a> {
                 .as_ref()
                 .is_none_or(|(key, _)| key != rows)
         {
-            let image = self.prepare_column_image(rows, Some(TRUNK_WINDOW));
+            let image = self.prepare_column_image(rows, true);
             self.trunk_column = Some((rows.to_vec(), image));
         }
     }
@@ -172,37 +179,127 @@ impl<'a> GraphImageManager<'a> {
             .map(|(_, image)| image)
     }
 
-    fn prepare_column_image(
+    /// Draws `rows` as one image of the window, or of lane 0 when `trunk`. Rows are kept packed
+    /// between calls, so scrolling draws only the rows that came into view.
+    fn prepare_column_image(&mut self, rows: &[CommitHash], trunk: bool) -> PreparedImage {
+        let window = if trunk {
+            Some(TRUNK_WINDOW)
+        } else {
+            self.window
+        };
+        let cache = if trunk {
+            &mut self.trunk_column_rows
+        } else {
+            &mut self.column_rows
+        };
+        let mut cache = std::mem::take(cache);
+        let encoded = self.encode_palette_column(rows, window, &mut cache);
+        if trunk {
+            self.trunk_column_rows = cache;
+        } else {
+            self.column_rows = cache;
+        }
+        let (bytes, cell_count) = encoded.unwrap_or_else(|| self.encode_rgba_column(rows, window));
+        let cell_width = cell_count * self.cells_per_lane();
+        self.image_protocol
+            .prepare_tall_image(&bytes, cell_width, rows.len())
+    }
+
+    /// The column as a palette PNG and its width in lanes, or `None` when the drawings have more
+    /// colors than a palette holds.
+    fn encode_palette_column(
         &mut self,
         rows: &[CommitHash],
         window: Option<RowWindow>,
-    ) -> PreparedImage {
-        let lane_px = self.image_params.width as usize;
-        let row_px = self.image_params.height as usize;
-        let mut drawn = Vec::with_capacity(rows.len());
-        for commit_hash in rows {
-            let (commit, cell_count, edges) = match window {
-                Some(window) => {
-                    window_row_drawing(self.graph, self.image_width_mode, commit_hash, window)
+        cache: &mut PackedRows,
+    ) -> Option<(Vec<u8>, usize)> {
+        loop {
+            let mut palette = self.column_palette.take()?;
+            match self.palette_column(rows, window, cache, &mut palette) {
+                Some(encoded) => {
+                    self.column_palette = Some(palette);
+                    return Some(encoded);
                 }
                 None => {
-                    let (pos_x, pos_y) = self.graph.commit_pos_map[commit_hash];
-                    let edges = &self.graph.edges[pos_y];
-                    let cell_count =
-                        single_row_cell_count(self.graph, self.image_width_mode, pos_x, edges);
-                    (Some((pos_x, pos_x)), cell_count, edges.clone())
+                    // Packed rows use the old bit depth.
+                    cache.rows.clear();
+                    self.column_rows.rows.clear();
+                    self.trunk_column_rows.rows.clear();
+                    if palette.depth < 8 {
+                        palette.depth = 8;
+                        self.column_palette = Some(palette);
+                    }
                 }
-            };
-            let pixels = draw_graph_row_pixels(
-                commit,
-                cell_count,
-                &edges,
-                &self.image_params,
-                &mut self.drawing_pixels,
-                self.graph_style,
-            );
-            drawn.push((cell_count, pixels));
+            }
         }
+    }
+
+    /// `None` when a color does not fit the palette at its bit depth.
+    fn palette_column(
+        &mut self,
+        rows: &[CommitHash],
+        window: Option<RowWindow>,
+        cache: &mut PackedRows,
+        palette: &mut ColumnPalette,
+    ) -> Option<(Vec<u8>, usize)> {
+        let lane_px = self.image_params.width as usize;
+        let row_px = self.image_params.height as usize;
+        if cache.window != window {
+            cache.window = window;
+            cache.rows.clear();
+        }
+        cache.clock += 1;
+        for commit_hash in rows {
+            if let Some(row) = cache.rows.get_mut(commit_hash) {
+                row.used = cache.clock;
+                continue;
+            }
+            let (cell_count, pixels) = self.draw_column_row(commit_hash, window);
+            let data = palette.pack(&pixels, cell_count * lane_px)?;
+            let row = PackedRow {
+                cell_count,
+                data,
+                used: cache.clock,
+            };
+            cache.rows.insert(commit_hash.clone(), row);
+        }
+        cache.evict(rows.len());
+
+        let cell_count = rows
+            .iter()
+            .map(|commit_hash| cache.rows[commit_hash].cell_count)
+            .max()
+            .unwrap_or(1);
+        let width = cell_count * lane_px;
+        // Each line starts with its filter type byte. Index 0 is transparent, so rows narrower
+        // than the widest one stay transparent on the right, like the cells next to a narrower
+        // row image.
+        let stride = palette.line_len(width) + 1;
+        let mut lines = vec![0; stride * row_px * rows.len()];
+        for (i, commit_hash) in rows.iter().enumerate() {
+            let row = &cache.rows[commit_hash];
+            let row_line_len = palette.line_len(row.cell_count * lane_px);
+            for (y, line) in row.data.chunks_exact(row_line_len).enumerate() {
+                let start = (i * row_px + y) * stride + 1;
+                lines[start..start + row_line_len].copy_from_slice(line);
+            }
+        }
+        let bytes = palette.encode(lines, stride, width as u32, (row_px * rows.len()) as u32);
+        Some((bytes, cell_count))
+    }
+
+    /// The column as an RGBA PNG and its width in lanes.
+    fn encode_rgba_column(
+        &mut self,
+        rows: &[CommitHash],
+        window: Option<RowWindow>,
+    ) -> (Vec<u8>, usize) {
+        let lane_px = self.image_params.width as usize;
+        let row_px = self.image_params.height as usize;
+        let drawn: Vec<(usize, Vec<u8>)> = rows
+            .iter()
+            .map(|commit_hash| self.draw_column_row(commit_hash, window))
+            .collect();
 
         // Rows narrower than the widest one stay transparent on the right, like the cells
         // next to a narrower row image.
@@ -218,9 +315,36 @@ impl<'a> GraphImageManager<'a> {
             }
         }
         let bytes = build_column_image(&canvas, width as u32, (row_px * rows.len()) as u32);
-        let cell_width = cell_count * self.cells_per_lane();
-        self.image_protocol
-            .prepare_tall_image(&bytes, cell_width, rows.len())
+        (bytes, cell_count)
+    }
+
+    /// The cell count and RGBA pixels of a row in a column image.
+    fn draw_column_row(
+        &mut self,
+        commit_hash: &CommitHash,
+        window: Option<RowWindow>,
+    ) -> (usize, Vec<u8>) {
+        let (commit, cell_count, edges) = match window {
+            Some(window) => {
+                window_row_drawing(self.graph, self.image_width_mode, commit_hash, window)
+            }
+            None => {
+                let (pos_x, pos_y) = self.graph.commit_pos_map[commit_hash];
+                let edges = &self.graph.edges[pos_y];
+                let cell_count =
+                    single_row_cell_count(self.graph, self.image_width_mode, pos_x, edges);
+                (Some((pos_x, pos_x)), cell_count, edges.clone())
+            }
+        };
+        let pixels = draw_graph_row_pixels(
+            commit,
+            cell_count,
+            &edges,
+            &self.image_params,
+            &mut self.drawing_pixels,
+            self.graph_style,
+        );
+        (cell_count, pixels)
     }
 
     pub fn image_ids(&self) -> &FxHashSet<u32> {
@@ -276,6 +400,143 @@ impl<'a> GraphImageManager<'a> {
         }
         self.image_ids.insert(image_id);
         image
+    }
+}
+
+/// Rows of one column image, packed into palette indices, for the window they were drawn in.
+#[derive(Debug, Default)]
+struct PackedRows {
+    window: Option<RowWindow>,
+    rows: FxHashMap<CommitHash, PackedRow>,
+    /// Counts the images drawn; rows keep the count of the last image they were in.
+    clock: u64,
+    /// Twice the most rows one image had, so the rows of a screen stay while a scroll draws only
+    /// the rows it brings in.
+    capacity: usize,
+}
+
+impl PackedRows {
+    /// Drops the least recently used rows past the capacity.
+    fn evict(&mut self, image_rows: usize) {
+        self.capacity = self.capacity.max(image_rows * 2);
+        if self.rows.len() <= self.capacity {
+            return;
+        }
+        let mut used: Vec<u64> = self.rows.values().map(|row| row.used).collect();
+        used.sort_unstable();
+        let keep_from = used[used.len() - self.capacity];
+        self.rows.retain(|_, row| row.used >= keep_from);
+    }
+}
+
+#[derive(Debug)]
+struct PackedRow {
+    cell_count: usize,
+    /// `ImageParams::height` lines of `ColumnPalette::line_len` bytes.
+    data: Vec<u8>,
+    used: u64,
+}
+
+/// Colors of the column images. A column has a few colors, so palette indices make its data a
+/// fraction of RGBA, which keeps encoding cheap and the PNG small; decoded pixels are the same.
+/// Index 0 is transparent and indices never change, so packed rows stay valid while `depth` does.
+#[derive(Debug)]
+struct ColumnPalette {
+    colors: Vec<u32>,
+    /// Bits per pixel, 4 or 8.
+    depth: usize,
+}
+
+impl Default for ColumnPalette {
+    fn default() -> Self {
+        Self {
+            colors: vec![0],
+            depth: 4,
+        }
+    }
+}
+
+impl ColumnPalette {
+    fn line_len(&self, width: usize) -> usize {
+        (width * self.depth).div_ceil(8)
+    }
+
+    /// Packs RGBA lines `width` pixels wide, or `None` when a color does not fit.
+    fn pack(&mut self, rgba: &[u8], width: usize) -> Option<Vec<u8>> {
+        let line_len = self.line_len(width);
+        let per_byte = 8 / self.depth;
+        let mut data = vec![0; rgba.len() / 4 / width * line_len];
+        let (mut last_color, mut last_index) = (0, 0);
+        for (line, packed) in rgba
+            .chunks_exact(width * 4)
+            .zip(data.chunks_exact_mut(line_len))
+        {
+            for (x, pixel) in line.as_chunks::<4>().0.iter().enumerate() {
+                let color = u32::from_ne_bytes(*pixel);
+                if color != last_color {
+                    last_color = color;
+                    last_index = self.index(color)?;
+                }
+                if last_index != 0 {
+                    let shift = (per_byte - 1 - x % per_byte) * self.depth;
+                    packed[x / per_byte] |= last_index << shift;
+                }
+            }
+        }
+        Some(data)
+    }
+
+    fn index(&mut self, color: u32) -> Option<u8> {
+        if let Some(index) = self.colors.iter().position(|&c| c == color) {
+            return Some(index as u8);
+        }
+        if self.colors.len() == 1 << self.depth {
+            return None;
+        }
+        self.colors.push(color);
+        Some((self.colors.len() - 1) as u8)
+    }
+
+    /// `lines` are `stride` bytes each: a zero, then the packed pixels. They are filtered with
+    /// Up, since the lines of a column repeat a lot, and compressed in one call at zlib's default
+    /// level; the png crate compresses line by line, which costs about 1 ms per image of 2600
+    /// lines. Measured on 78 rows of 65 lanes: 24 KB in 5 ms, where RGBA took 73 KB in 50 ms.
+    fn encode(&self, mut lines: Vec<u8>, stride: usize, width: u32, height: u32) -> Vec<u8> {
+        const UP: u8 = 2;
+        // Bottom up, so each line is filtered against the line above before that one is.
+        for end in (stride..=lines.len()).rev().step_by(stride) {
+            let start = end - stride;
+            if start >= stride {
+                let (above, line) = lines.split_at_mut(start);
+                let above = &above[start - stride + 1..];
+                for (byte, prior) in line[1..].iter_mut().zip(above) {
+                    *byte = byte.wrapping_sub(*prior);
+                }
+            }
+            lines[start] = UP;
+        }
+        let idat = miniz_oxide::deflate::compress_to_vec_zlib(&lines, 6);
+
+        let colors: Vec<[u8; 4]> = self.colors.iter().map(|c| c.to_ne_bytes()).collect();
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(if self.depth == 4 {
+            png::BitDepth::Four
+        } else {
+            png::BitDepth::Eight
+        });
+        encoder.set_palette(
+            colors
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2]])
+                .collect::<Vec<_>>(),
+        );
+        encoder.set_trns(colors.iter().map(|c| c[3]).collect::<Vec<_>>());
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &idat).unwrap();
+        writer.finish().unwrap();
+        bytes
     }
 }
 

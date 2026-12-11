@@ -106,3 +106,138 @@ fn row_images_hash(graph: &graph::Graph) -> u64 {
     }
     h.finish()
 }
+
+/// Fingerprints the column images (one image of the visible rows) while scrolling: decoded pixels
+/// and the cell size of each, so the encoding may change but the picture may not. Usage:
+/// `SERIE_GRAPH_FINGERPRINT_REPOS=/path/a cargo test --release graph_column_fingerprint -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn graph_column_fingerprint() {
+    let repos = std::env::var(REPOS_ENV).expect("set SERIE_GRAPH_FINGERPRINT_REPOS");
+    for repo in repos.split(':') {
+        let repository = git::Repository::load(
+            Path::new(repo),
+            git::SortCommit::Chronological,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let graph = graph::calc_graph(&repository, None);
+        for case in COLUMN_CASES {
+            let start = std::time::Instant::now();
+            let (images, hash) = column_images_hash(&graph, case);
+            println!(
+                "COLUMN_FINGERPRINT repo={repo} case={} images={images} hash={hash:016x} ms={:.0}",
+                case.name,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+}
+
+struct ColumnCase {
+    name: &'static str,
+    style: graph::GraphStyle,
+    cell_width_type: graph::CellWidthType,
+    antialias: bool,
+    width_mode: graph::GraphImageWidthMode,
+    /// `None` draws whole rows. Otherwise `(lo, lanes, pin_trunk)`; `lo` moves by 2 every 40 steps.
+    window: Option<(usize, usize, bool)>,
+    height: usize,
+}
+
+const COLUMN_CASES: &[ColumnCase] = &[
+    ColumnCase {
+        name: "whole-78",
+        style: graph::GraphStyle::Rounded,
+        cell_width_type: graph::CellWidthType::Double,
+        antialias: false,
+        width_mode: graph::GraphImageWidthMode::Compact,
+        window: None,
+        height: 78,
+    },
+    ColumnCase {
+        name: "window-52",
+        style: graph::GraphStyle::Rounded,
+        cell_width_type: graph::CellWidthType::Double,
+        antialias: false,
+        width_mode: graph::GraphImageWidthMode::Compact,
+        window: Some((0, 5, false)),
+        height: 52,
+    },
+    ColumnCase {
+        name: "window-pinned-52",
+        style: graph::GraphStyle::Rounded,
+        cell_width_type: graph::CellWidthType::Double,
+        antialias: false,
+        width_mode: graph::GraphImageWidthMode::Compact,
+        window: Some((3, 9, true)),
+        height: 52,
+    },
+    ColumnCase {
+        name: "fixed-curved-single-40",
+        style: graph::GraphStyle::Curved,
+        cell_width_type: graph::CellWidthType::Single,
+        antialias: false,
+        width_mode: graph::GraphImageWidthMode::Fixed,
+        window: Some((2, 10, false)),
+        height: 40,
+    },
+    ColumnCase {
+        name: "antialias-angular-40",
+        style: graph::GraphStyle::Angular,
+        cell_width_type: graph::CellWidthType::Double,
+        antialias: true,
+        width_mode: graph::GraphImageWidthMode::Compact,
+        window: None,
+        height: 40,
+    },
+];
+
+/// Scrolls one row at a time over the first 300 offsets, then by 211 rows to the end.
+fn column_images_hash(graph: &graph::Graph, case: &ColumnCase) -> (usize, u64) {
+    let color_set = color::GraphColorSet::new(&config::GraphColorConfig::default());
+    let mut manager = graph::GraphImageManager::new(
+        graph,
+        &color_set,
+        case.cell_width_type,
+        case.style,
+        case.antialias,
+        case.width_mode,
+        crate::protocol::ImageProtocol::Iterm2 { tmux: false },
+    );
+    let hashes: Vec<_> = graph
+        .commits
+        .iter()
+        .map(|c| c.commit_hash.clone())
+        .collect();
+    let last = hashes.len().saturating_sub(case.height);
+    let offsets = (0..300.min(last)).chain((300..=last).step_by(211));
+    let mut h = FxHasher::default();
+    let mut images = 0;
+    for (step, offset) in offsets.enumerate() {
+        match case.window {
+            Some((lo, lanes, pin)) => manager.set_window(
+                graph::RowWindow {
+                    lo: lo + step / 40 % 2 * 2,
+                    lanes,
+                },
+                true,
+                pin,
+            ),
+            None => manager.set_window(graph::RowWindow { lo: 0, lanes: 1 }, false, false),
+        }
+        manager.ensure_column(&hashes[offset..offset + case.height]);
+        let trunk = manager.trunk_column_image();
+        for image in manager.column_image().into_iter().chain(trunk) {
+            let (cells, _, _, pixels) = super::column::decode_column_image(image);
+            cells.hash(&mut h);
+            h.write_u32(pixels.width());
+            h.write_u32(pixels.height());
+            h.write(pixels.as_raw());
+            images += 1;
+        }
+    }
+    (images, h.finish())
+}
