@@ -29,6 +29,11 @@ use crate::{
 
 pub(super) const WIDTH: u16 = 80;
 pub(super) const HEIGHT: u16 = 30;
+
+thread_local! {
+    /// The terminal height the backend reports; the model screen stays `HEIGHT` rows.
+    pub(super) static TERM_HEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(HEIGHT) };
+}
 /// The view is 28 rows over the 2 status rows; the detail panel takes its last 20 rows.
 const LIST_ROWS: u16 = 8;
 const VIEW_ROWS: u16 = 28;
@@ -115,12 +120,12 @@ impl Backend for RecordingBackend {
     }
 
     fn size(&self) -> std::io::Result<Size> {
-        Ok(Size::new(WIDTH, HEIGHT))
+        Ok(Size::new(WIDTH, TERM_HEIGHT.get()))
     }
 
     fn window_size(&mut self) -> std::io::Result<WindowSize> {
         Ok(WindowSize {
-            columns_rows: Size::new(WIDTH, HEIGHT),
+            columns_rows: Size::new(WIDTH, TERM_HEIGHT.get()),
             pixels: Size::default(),
         })
     }

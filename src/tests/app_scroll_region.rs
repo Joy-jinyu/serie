@@ -11,12 +11,12 @@ use super::{
     clear_fullscreen,
     detail_redraw_tests::{
         build_linear_repository, differing_cells, frame, press, FrameOutput, RecordingBackend,
-        Screen, Shown, HEIGHT,
+        Screen, Shown, HEIGHT, TERM_HEIGHT,
     },
     refs_list_tests::{with_app_configured, with_app_using, Session, TestResult},
 };
 use crate::{
-    config::UiConfig, protocol::ImageProtocol, ref_filter_tests::load,
+    config::UiConfig, event::AppEvent, protocol::ImageProtocol, ref_filter_tests::load,
     test_support::git::GitRepository,
 };
 
@@ -228,5 +228,72 @@ fn kitty_does_not_scroll() -> TestResult {
             assert_eq!(out.scrolls, vec![]);
         }
     });
+    Ok(())
+}
+
+/// The rows of `screen` within the terminal's current height that differ from a full redraw.
+fn differing_rows_within(s: &mut Session, screen: &Screen, height: u16) -> Vec<usize> {
+    let expected = fully_redrawn(s);
+    let mut rows: Vec<usize> = differing_cells(&screen.cells, &expected)
+        .into_iter()
+        .map(|(_, y, _, _)| y)
+        .filter(|&y| y < height as usize)
+        .collect();
+    rows.dedup();
+    rows
+}
+
+#[test]
+fn a_new_height_keeping_the_list_area_redraws_its_graph() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_linear_repository(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app_using(&repository, None, ITERM2, |s| {
+        s.app.scroll_moves_images = true;
+        // The detail panel leaves the list one row at either height.
+        TERM_HEIGHT.set(23);
+        let mut terminal = Terminal::new(RecordingBackend::new()).unwrap();
+        let mut screen = Screen::new(ITERM2);
+        frame(s, &mut terminal, &mut screen);
+        assert!(s.app.handle_app_event(AppEvent::OpenDetail)?.is_none());
+        frame(s, &mut terminal, &mut screen);
+        frame(s, &mut terminal, &mut screen);
+
+        TERM_HEIGHT.set(22);
+        assert!(s.app.handle_app_event(AppEvent::Resize(80, 22))?.is_none());
+        frame(s, &mut terminal, &mut screen);
+        assert_eq!(differing_rows_within(s, &screen, 22), Vec::<usize>::new());
+        TERM_HEIGHT.set(HEIGHT);
+        Ok::<_, std::io::Error>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_resize_after_planning_a_scroll_redraws_everything() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_linear_repository(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app_using(&repository, None, ITERM2, |s| {
+        s.app.scroll_moves_images = true;
+        TERM_HEIGHT.set(HEIGHT);
+        let mut terminal = Terminal::new(RecordingBackend::new()).unwrap();
+        let mut screen = Screen::new(ITERM2);
+        frame(s, &mut terminal, &mut screen);
+        for _ in 0..LIST_ROWS {
+            press(s, KeyCode::Char('j'), NONE);
+        }
+        // The terminal shrinks after the frame is planned, before it is drawn.
+        s.app.prepare_render(&mut terminal)?;
+        TERM_HEIGHT.set(20);
+        s.app.draw(&mut terminal)?;
+        let out = screen.apply(&terminal.backend().take_output());
+        assert_eq!(out.scrolls, vec![]);
+        assert_eq!(differing_rows_within(s, &screen, 20), Vec::<usize>::new());
+        TERM_HEIGHT.set(HEIGHT);
+        Ok::<_, std::io::Error>(())
+    })?;
     Ok(())
 }

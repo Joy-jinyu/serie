@@ -450,6 +450,18 @@ impl App<'_> {
         &mut self,
         terminal: &mut Terminal<B>,
     ) -> Result<(), std::io::Error> {
+        // A size change found while drawing clears the screen and drops the scrolled frame, so
+        // look for it before scrolling, and then plan a frame that draws everything.
+        terminal.autoresize()?;
+        let area: Rect = terminal.size()?.into();
+        if self
+            .last_frame
+            .as_ref()
+            .is_some_and(|last| last.area != area)
+        {
+            self.last_frame = None;
+            self.prepare_render(terminal)?;
+        }
         match self.app_status.pending_clear {
             PendingClear::None => {}
             PendingClear::ViewImages => self.clear_view_image_area(terminal)?,
