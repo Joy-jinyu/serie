@@ -45,11 +45,19 @@ For detailed usage, configuration, and advanced features, see [the full document
 
 ## Installation
 
-To install this fork:
+To install this fork with Homebrew:
+
+```
+$ brew install joy-jinyu/tap/serie
+```
+
+Or with Cargo:
 
 ```
 $ cargo install --locked --git https://github.com/Joy-jinyu/serie
 ```
+
+See [FORK.md](./FORK.md#installing-this-fork) for prebuilt binaries and for replacing an upstream install.
 
 To install upstream Serie with Cargo:
 

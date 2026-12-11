@@ -53,13 +53,25 @@ Measurements and the full change list are in [pull request #1](https://github.co
 
 ## Installing this fork
 
-The crates.io, Homebrew, and other packages install upstream Serie, not this fork. To build this fork:
+The crates.io and Homebrew core packages named `serie` install upstream Serie, not this fork.
+
+With Homebrew, from this fork's tap:
+
+```
+$ brew install joy-jinyu/tap/serie
+```
+
+If upstream Serie is already installed with Homebrew, remove it first with `brew uninstall serie`, because both install a binary named `serie`.
+
+Prebuilt binaries for macOS and Linux are also attached to each [release](https://github.com/Joy-jinyu/serie/releases).
+
+With Cargo:
 
 ```
 $ cargo install --locked --git https://github.com/Joy-jinyu/serie
 ```
 
-The binary is still named `serie`. It replaces an upstream `serie` installed with Cargo.
+Releases of this fork start at `0.12.0`. They follow this fork's own changes, not upstream version numbers.
 
 ## Keeping up with upstream
 
