@@ -5,6 +5,9 @@
 
 A rich git commit graph in your terminal, like magic 📚
 
+> [!NOTE]
+> This is an independently maintained fork of [lusingander/serie](https://github.com/lusingander/serie), started from `v0.11.1`. It adds iTerm2 support inside tmux, a lane window, a ref filter panel, and drawing and loading performance work. See [FORK.md](./FORK.md) for the background, the reasons it runs independently, and how to install it. The documentation links below point to the upstream site and do not cover the fork's additions.
+
 <img src="./img/demo.gif">
 
 (This demo shows [Ratatui](https://github.com/ratatui/ratatui) repository!)
@@ -42,13 +45,19 @@ For detailed usage, configuration, and advanced features, see [the full document
 
 ## Installation
 
-If you're using Cargo:
+To install this fork:
+
+```
+$ cargo install --locked --git https://github.com/Joy-jinyu/serie
+```
+
+To install upstream Serie with Cargo:
 
 ```
 $ cargo install --locked serie
 ```
 
-For other download options, see [Installation](https://lusingander.github.io/serie/getting-started/installation.html).
+For other download options of upstream Serie, see [Installation](https://lusingander.github.io/serie/getting-started/installation.html).
 
 ## Usage
 
