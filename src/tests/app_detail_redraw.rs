@@ -193,7 +193,7 @@ impl FrameOutput {
     }
 
     /// Rows outside `rows` that got text, other than at the cell an image starts.
-    fn text_rows_outside(&self, rows: std::ops::Range<u16>) -> Vec<u16> {
+    pub(super) fn text_rows_outside(&self, rows: std::ops::Range<u16>) -> Vec<u16> {
         let mut text_rows: Vec<u16> = self
             .text
             .iter()

@@ -327,3 +327,103 @@ fn a_resize_while_drawing_a_scroll_redraws_everything_next() -> TestResult {
     })?;
     Ok(())
 }
+
+/// Waits for events like the app loop does; with none queued this is the idle timeout. Without
+/// a pieced column the app would wait for an event forever.
+fn idle(s: &mut Session) {
+    assert!(s.app.view.graph_pieced());
+    assert!(s.app.handle_pending_events().unwrap().is_none());
+}
+
+#[test]
+fn stopping_sends_the_pieced_column_as_one_image() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_linear_repository(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app_using(&repository, None, ITERM2, |s| {
+        s.app.scroll_moves_images = true;
+        let mut terminal = Terminal::new(RecordingBackend::new()).unwrap();
+        let mut screen = Screen::new(ITERM2);
+        step(s, &mut terminal, &mut screen, &[]);
+        let down = [(KeyCode::Char('j'), NONE)];
+        // Moving within the screen keeps one image: nothing to send when it stops.
+        for _ in 1..LIST_ROWS {
+            step(s, &mut terminal, &mut screen, &down);
+        }
+        assert!(!s.app.view.graph_pieced());
+
+        // Comparing with a full redraw draws the column whole, so just draw these frames.
+        for _ in 0..5 {
+            press(s, KeyCode::Char('j'), NONE);
+            frame(s, &mut terminal, &mut screen);
+        }
+        assert!(s.app.view.graph_pieced());
+        let before = screen.cells.clone();
+        idle(s);
+        let out = step(s, &mut terminal, &mut screen, &[]);
+        assert_eq!(out.scrolls, vec![]);
+        assert_eq!(image_rows_and_heights(&out), vec![(0, LIST_ROWS)]);
+        // No text changes; only blanks next to the graph may be written again.
+        let text_changed = out
+            .text
+            .iter()
+            .filter(|&&(x, y)| {
+                let (x, y) = (x as usize, y as usize);
+                matches!(before[y][x], Shown::Text(_)) && before[y][x] != screen.cells[y][x]
+            })
+            .count();
+        assert_eq!(text_changed, 0);
+        assert!(!s.app.view.graph_pieced());
+    });
+    Ok(())
+}
+
+#[test]
+fn stopping_brings_back_images_a_redrawn_region_lost() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_linear_repository(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app_using(&repository, None, ITERM2, |s| {
+        s.app.scroll_moves_images = true;
+        let mut terminal = Terminal::new(RecordingBackend::new()).unwrap();
+        let mut screen = Screen::new(ITERM2);
+        step(s, &mut terminal, &mut screen, &[]);
+        for _ in 0..LIST_ROWS + 3 {
+            press(s, KeyCode::Char('j'), NONE);
+            frame(s, &mut terminal, &mut screen);
+        }
+        // tmux redrew the list rows from its own grid instead of scrolling: every image is gone.
+        for row in &mut screen.cells[..LIST_ROWS as usize] {
+            for cell in row.iter_mut() {
+                if matches!(cell, Shown::Image(_)) {
+                    *cell = Shown::Text(' ');
+                }
+            }
+        }
+        idle(s);
+        step(s, &mut terminal, &mut screen, &[]);
+    });
+    Ok(())
+}
+
+#[test]
+fn kitty_never_waits_to_regather() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    build_linear_repository(dir.path());
+    let repository = load(dir.path(), None)?;
+
+    with_app_using(&repository, None, ImageProtocol::Kitty, |s| {
+        s.app.scroll_moves_images = true;
+        let mut terminal = Terminal::new(RecordingBackend::new()).unwrap();
+        let mut screen = Screen::new(ImageProtocol::Kitty);
+        frame(s, &mut terminal, &mut screen);
+        for _ in 0..LIST_ROWS + 5 {
+            press(s, KeyCode::Char('j'), NONE);
+            frame(s, &mut terminal, &mut screen);
+            assert!(!s.app.view.graph_pieced());
+        }
+    });
+    Ok(())
+}

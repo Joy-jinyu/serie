@@ -338,6 +338,8 @@ pub struct CommitListState<'a> {
     graph_paint: GraphPaint,
     /// The scroll the terminal does before this frame, taken by the app.
     pending_scroll: Option<ListScroll>,
+    /// The graph column on the terminal is pieced together from the rows scrolled in.
+    graph_pieced: bool,
 }
 
 /// The list area the last render drew, and what decides its graph images.
@@ -412,6 +414,7 @@ impl<'a> CommitListState<'a> {
             screen: None,
             graph_paint: GraphPaint::Full,
             pending_scroll: None,
+            graph_pieced: false,
         }
     }
 
@@ -560,8 +563,14 @@ impl<'a> CommitListState<'a> {
             let rows: Vec<CommitHash> = visible.map(|c| c.commit.commit_hash.clone()).collect();
             self.graph_paint = self.plan_graph_paint(scroll_width, rows.len());
             let rows = match self.graph_paint {
-                GraphPaint::Full => &rows[..],
-                GraphPaint::Rows { start, len } => &rows[start..start + len],
+                GraphPaint::Full => {
+                    self.graph_pieced = false;
+                    &rows[..]
+                }
+                GraphPaint::Rows { start, len } => {
+                    self.graph_pieced |= len > 0;
+                    &rows[start..start + len]
+                }
             };
             if !rows.is_empty() {
                 self.graph_image_manager.ensure_column(rows);
@@ -602,6 +611,13 @@ impl<'a> CommitListState<'a> {
         }
         let start = if delta > 0 { rows - moved } else { 0 };
         GraphPaint::Rows { start, len: moved }
+    }
+
+    /// Whether the graph column on the terminal is several images, from scrolling. Drawing the
+    /// next frame with `scroll_width: None` sends it as one image again, which also brings back
+    /// any part a terminal that redrew instead of scrolling lost.
+    pub fn graph_pieced(&self) -> bool {
+        self.graph_pieced
     }
 
     /// The scroll planned with the graph uploads, which must reach the terminal before the frame.
