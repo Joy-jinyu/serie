@@ -172,6 +172,12 @@ impl<'a> RefsView<'a> {
             .ensure_visible_graph_uploaded(scroll_width);
     }
 
+    pub fn graph_pieced(&self) -> bool {
+        self.commit_list_state
+            .as_ref()
+            .is_some_and(CommitListState::graph_pieced)
+    }
+
     pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
         self.as_mut_list_state().take_pending_scroll()
     }

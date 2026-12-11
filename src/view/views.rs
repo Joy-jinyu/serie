@@ -82,6 +82,16 @@ impl<'a> View<'a> {
         }
     }
 
+    pub fn graph_pieced(&self) -> bool {
+        match self {
+            View::Default | View::Help(_) => false,
+            View::List(view) => view.graph_pieced(),
+            View::Detail(view) => view.graph_pieced(),
+            View::UserCommand(view) => view.graph_pieced(),
+            View::Refs(view) => view.graph_pieced(),
+        }
+    }
+
     pub fn take_list_scroll(&mut self) -> Option<ListScroll> {
         match self {
             View::Default | View::Help(_) => None,

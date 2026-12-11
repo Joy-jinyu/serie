@@ -94,6 +94,9 @@ pub struct AppContext {
     pub tmux_pane_origin: Cell<Option<(u16, u16)>>,
 }
 
+/// How long scrolling must stop before the pieced graph column is sent as one image.
+const REGATHER_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 #[derive(Debug, Default, PartialEq, Eq)]
 enum PendingClear {
     #[default]
@@ -127,6 +130,8 @@ pub struct App<'a> {
     scroll_moves_images: bool,
     /// The last frame drawn, kept while `scroll_moves_images` to be scrolled with the terminal.
     last_frame: Option<Buffer>,
+    /// The next frame sends the graph column as one image again, without scrolling.
+    regather_graph: bool,
 }
 
 impl<'a> App<'a> {
@@ -182,6 +187,7 @@ impl<'a> App<'a> {
             held_event: None,
             scroll_moves_images: false,
             last_frame: None,
+            regather_graph: false,
         };
 
         if let Some(warning) = &graph.warning {
@@ -223,7 +229,19 @@ impl App<'_> {
     /// Other views size and clamp their scrolling when drawn, and other events can change what
     /// the next key does, so they end the batch and the event that follows waits for a frame.
     fn handle_pending_events(&mut self) -> Result<Option<Ret>, std::io::Error> {
-        let mut event = self.held_event.take().unwrap_or_else(|| self.ec.recv());
+        let mut event = match self.held_event.take() {
+            Some(event) => event,
+            // Once scrolling stops, the column pieced together from scrolled-in rows is sent as
+            // one image again. A single timeout, so an idle app still only waits.
+            None if self.view.graph_pieced() => match self.ec.recv_timeout(REGATHER_DELAY) {
+                Some(event) => event,
+                None => {
+                    self.regather_graph = true;
+                    return Ok(None);
+                }
+            },
+            None => self.ec.recv(),
+        };
         loop {
             let is_key = matches!(event, AppEvent::Key(_));
             if let Some(ret) = self.handle_app_event(event)? {
@@ -438,7 +456,9 @@ impl App<'_> {
             self.app_status.pending_clear = PendingClear::Screen;
         }
         // The terminal still shows the last frame unless something clears it first.
+        let regather = std::mem::take(&mut self.regather_graph);
         let scroll_width = (self.scroll_moves_images
+            && !regather
             && self.last_frame.is_some()
             && self.app_status.pending_clear == PendingClear::None)
             .then_some(area.width);

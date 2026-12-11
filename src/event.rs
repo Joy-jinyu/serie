@@ -210,6 +210,11 @@ impl EventController {
         self.rx.recv()
     }
 
+    /// `None` when no event comes within `timeout`.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<AppEvent> {
+        self.rx.rx.recv_timeout(timeout).ok()
+    }
+
     /// A controller without the terminal input thread; the test sends the events.
     #[cfg(test)]
     pub fn without_input() -> Self {
