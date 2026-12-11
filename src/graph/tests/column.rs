@@ -53,15 +53,14 @@ impl Drawing {
 
 const TRUNK: graph::RowWindow = graph::RowWindow { lo: 0, lanes: 1 };
 
-/// `(offset, window)`, where the window is `None` for whole rows, else `(lo, lanes, pin_trunk)`.
-type Step = (usize, Option<(usize, usize, bool)>);
+/// `(offset, rows, window)`: the image of `rows` rows from `offset`, where the window is `None` for whole rows, else `(lo, lanes, pin_trunk)`.
+type Step = (usize, usize, Option<(usize, usize, bool)>);
 
 /// Draws every step with one manager and checks each column against the row images. Returns the
 /// PNG header of every column image.
 fn assert_columns_match_rows(
     graph: &graph::Graph,
     drawing: &Drawing,
-    height: usize,
     steps: &[Step],
 ) -> Vec<(png::ColorType, png::BitDepth)> {
     let color_set = color::GraphColorSet::new(&drawing.colors);
@@ -83,8 +82,8 @@ fn assert_columns_match_rows(
         .map(|c| c.commit_hash.clone())
         .collect();
     let mut headers = Vec::new();
-    for &(offset, window) in steps {
-        let rows = &hashes[offset..offset + height];
+    for &(offset, len, window) in steps {
+        let rows = &hashes[offset..offset + len];
         // Without a window the manager draws whole rows, except in Fixed width mode.
         let (row_window, truncated, pin) = match window {
             Some((lo, lanes, pin)) => (graph::RowWindow { lo, lanes }, true, pin),
@@ -130,7 +129,7 @@ fn assert_columns_match_rows(
             let lane_width = row_images[0].1.width() / row_images[0].0 as u32;
             let row_height = row_images[0].1.height();
             let mut stacked =
-                image::RgbaImage::new(lane_width * cell_count as u32, row_height * height as u32);
+                image::RgbaImage::new(lane_width * cell_count as u32, row_height * len as u32);
             for (i, (_, row)) in row_images.iter().enumerate() {
                 image::imageops::replace(
                     &mut stacked,
@@ -143,7 +142,7 @@ fn assert_columns_match_rows(
             let (cells, color_type, bit_depth, pixels) = decode_column_image(image);
             assert_eq!(
                 cells,
-                format!("width={};height={height}", cell_count * cells_per_lane),
+                format!("width={};height={len}", cell_count * cells_per_lane),
                 "offset {offset}, window {window:?}"
             );
             assert!(
@@ -179,11 +178,15 @@ fn branches_repository(path: &Path, branches: usize) -> git::Repository {
 }
 
 /// Every offset down and back up, one row at a time.
-fn scroll(last: usize, window: impl Fn(usize) -> Option<(usize, usize, bool)>) -> Vec<Step> {
+fn scroll(
+    last: usize,
+    height: usize,
+    window: impl Fn(usize) -> Option<(usize, usize, bool)>,
+) -> Vec<Step> {
     (0..=last)
         .chain((0..last).rev())
         .enumerate()
-        .map(|(step, offset)| (offset, window(step)))
+        .map(|(step, offset)| (offset, height, window(step)))
         .collect()
 }
 
@@ -195,16 +198,16 @@ fn column_image_matches_row_images_while_scrolling() {
     let height = 6;
     let last = graph.commits.len() - height;
 
-    let mut steps = scroll(last, |_| None);
+    let mut steps = scroll(last, height, |_| None);
     // The window moves every third step, and lane 0 is pinned while it is away from the left.
-    steps.extend(scroll(last, |step| {
+    steps.extend(scroll(last, height, |step| {
         let lo = step / 3 % 3;
         Some((lo, 4, lo > 0))
     }));
     // Back to whole rows after the windows.
-    steps.extend(scroll(last, |_| None));
+    steps.extend(scroll(last, height, |_| None));
 
-    let headers = assert_columns_match_rows(&graph, &Drawing::new(), height, &steps);
+    let headers = assert_columns_match_rows(&graph, &Drawing::new(), &steps);
     assert!(headers
         .iter()
         .all(|&header| header == (png::ColorType::Indexed, png::BitDepth::Four)));
@@ -224,8 +227,8 @@ fn column_image_matches_row_images_with_single_cells_and_fixed_width() {
         ..Drawing::new()
     };
 
-    let steps = scroll(last, |step| Some((step / 4 % 2, 7, false)));
-    assert_columns_match_rows(&graph, &drawing, height, &steps);
+    let steps = scroll(last, height, |step| Some((step / 4 % 2, 7, false)));
+    assert_columns_match_rows(&graph, &drawing, &steps);
 }
 
 #[test]
@@ -241,8 +244,8 @@ fn column_image_matches_row_images_with_more_than_16_colors() {
     };
 
     // Lane 0 is pinned, so its column keeps rows packed with 4 bits when the palette grows.
-    let steps = scroll(last, |_| Some((1, 18, true)));
-    let headers = assert_columns_match_rows(&graph, &drawing, height, &steps);
+    let steps = scroll(last, height, |_| Some((1, 18, true)));
+    let headers = assert_columns_match_rows(&graph, &drawing, &steps);
     // The palette switches to 8 bits once the rows with all lanes have been drawn.
     assert_eq!(
         headers.first(),
@@ -268,11 +271,11 @@ fn column_image_matches_row_images_with_antialias() {
         ..Drawing::new()
     };
 
-    let mut steps = scroll(last, |_| None);
-    steps.extend(scroll(last, |step| {
+    let mut steps = scroll(last, height, |_| None);
+    steps.extend(scroll(last, height, |step| {
         Some((step / 3 % 2, 12, step / 3 % 2 == 1))
     }));
-    let headers = assert_columns_match_rows(&graph, &drawing, height, &steps);
+    let headers = assert_columns_match_rows(&graph, &drawing, &steps);
     // Blended edges have more colors than a palette holds.
     assert_eq!(
         headers.last(),
@@ -306,8 +309,39 @@ fn column_image_matches_row_images_with_odd_widths_and_translucent_colors() {
         ..Drawing::new()
     };
 
-    let headers = assert_columns_match_rows(&graph, &drawing, height, &scroll(last, |_| None));
+    let headers = assert_columns_match_rows(&graph, &drawing, &scroll(last, height, |_| None));
     assert!(headers
         .iter()
         .all(|&header| header == (png::ColorType::Indexed, png::BitDepth::Four)));
+}
+
+/// Like a terminal that scrolls the list: while scrolling, only the row brought in gets an image,
+/// and the whole screen gets one when the scroll stops.
+#[test]
+fn column_image_matches_row_images_for_rows_brought_in_by_scrolling() {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = branches_repository(dir.path(), 8);
+    let graph = graph::calc_graph(&repository, None);
+    let height = 6;
+    let last = graph.commits.len() - height;
+
+    let mut steps = Vec::new();
+    for window in [None, Some((1, 4, true))] {
+        steps.push((0, height, window));
+        for offset in 1..=last {
+            // Down: the row at the bottom.
+            steps.push((offset + height - 1, 1, window));
+            if offset % 4 == 0 {
+                steps.push((offset, height, window));
+            }
+        }
+        for offset in (0..last).rev() {
+            // Up: the row at the top.
+            steps.push((offset, 1, window));
+            if offset % 3 == 0 {
+                steps.push((offset, height, window));
+            }
+        }
+    }
+    assert_columns_match_rows(&graph, &Drawing::new(), &steps);
 }

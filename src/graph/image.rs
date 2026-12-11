@@ -248,18 +248,22 @@ impl<'a> GraphImageManager<'a> {
             cache.window = window;
             cache.rows.clear();
         }
-        let mut previous = std::mem::take(&mut cache.rows);
+        cache.clock += 1;
         for commit_hash in rows {
-            let row = match previous.remove(commit_hash) {
-                Some(row) => row,
-                None => {
-                    let (cell_count, pixels) = self.draw_column_row(commit_hash, window);
-                    let data = palette.pack(&pixels, cell_count * lane_px)?;
-                    PackedRow { cell_count, data }
-                }
+            if let Some(row) = cache.rows.get_mut(commit_hash) {
+                row.used = cache.clock;
+                continue;
+            }
+            let (cell_count, pixels) = self.draw_column_row(commit_hash, window);
+            let data = palette.pack(&pixels, cell_count * lane_px)?;
+            let row = PackedRow {
+                cell_count,
+                data,
+                used: cache.clock,
             };
             cache.rows.insert(commit_hash.clone(), row);
         }
+        cache.evict(rows.len());
 
         let cell_count = rows
             .iter()
@@ -404,6 +408,25 @@ impl<'a> GraphImageManager<'a> {
 struct PackedRows {
     window: Option<RowWindow>,
     rows: FxHashMap<CommitHash, PackedRow>,
+    /// Counts the images drawn; rows keep the count of the last image they were in.
+    clock: u64,
+    /// Twice the most rows one image had, so the rows of a screen stay while a scroll draws only
+    /// the rows it brings in.
+    capacity: usize,
+}
+
+impl PackedRows {
+    /// Drops the least recently used rows past the capacity.
+    fn evict(&mut self, image_rows: usize) {
+        self.capacity = self.capacity.max(image_rows * 2);
+        if self.rows.len() <= self.capacity {
+            return;
+        }
+        let mut used: Vec<u64> = self.rows.values().map(|row| row.used).collect();
+        used.sort_unstable();
+        let keep_from = used[used.len() - self.capacity];
+        self.rows.retain(|_, row| row.used >= keep_from);
+    }
 }
 
 #[derive(Debug)]
@@ -411,6 +434,7 @@ struct PackedRow {
     cell_count: usize,
     /// `ImageParams::height` lines of `ColumnPalette::line_len` bytes.
     data: Vec<u8>,
+    used: u64,
 }
 
 /// Colors of the column images. A column has a few colors, so palette indices make its data a
